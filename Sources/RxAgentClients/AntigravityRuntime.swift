@@ -819,7 +819,11 @@ public actor AntigravityRuntime {
         isoPlain.formatOptions = [.withInternetDateTime]
 
         let groups: [AntigravityUsageGroup] = rawGroups.compactMap { entry in
-            guard let label = entry["label"] as? String else { return nil }
+            guard let label = (entry["label"] as? String)
+                ?? (entry["name"] as? String)
+                ?? (entry["displayName"] as? String)
+                ?? (entry["display_name"] as? String)
+            else { return nil }
             let models = entry["models"] as? [String] ?? []
             let rawBuckets = entry["buckets"] as? [[String: Any]] ?? []
             let buckets: [AntigravityUsageBucket] = rawBuckets.compactMap { bucket in

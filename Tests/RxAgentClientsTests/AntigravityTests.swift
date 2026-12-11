@@ -159,5 +159,46 @@ struct AntigravityTests {
         #expect(runtime.preferredInstallation(official: official, catalog: catalog)?.kind == .officialCLI)
         #expect(runtime.preferredInstallation(official: nil, catalog: catalog)?.kind == .catalogBinary)
     }
+
+    @Test("Decodes live agy 1.5.29 usage JSON with group name field")
+    func decodesLiveCLIUsageJSONWithNameField() throws {
+        let json = """
+        {
+          "status": "SUCCESS",
+          "command": {
+            "name": "usage",
+            "data": {
+              "groups": [
+                {
+                  "name": "Gemini Models",
+                  "buckets": [
+                    {
+                      "id": "gemini-weekly",
+                      "name": "Weekly Limit Remaining",
+                      "window": "weekly",
+                      "remaining_fraction": 0.60,
+                      "reset_time": "2026-12-13T11:20:38Z"
+                    },
+                    {
+                      "id": "gemini-5h",
+                      "name": "Five Hour Limit Remaining",
+                      "window": "5h",
+                      "remaining_fraction": 0.625,
+                      "reset_time": "2026-12-11T14:58:12Z"
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        }
+        """
+        let snapshot = try AntigravityRuntime.decodeUsageJSON(Data(json.utf8))
+        #expect(snapshot.groups.count == 1)
+        #expect(snapshot.groups[0].label == "Gemini Models")
+        #expect(snapshot.groups[0].buckets.count == 2)
+        #expect(snapshot.groups[0].buckets[1].window == "5h")
+        #expect(abs(snapshot.groups[0].buckets[1].usedFraction - 0.375) < 0.001)
+    }
 }
 #endif
