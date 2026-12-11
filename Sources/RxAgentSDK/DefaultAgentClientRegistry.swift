@@ -18,7 +18,7 @@ public enum DefaultAgentClientRegistry {
         ]
 
         #if os(macOS)
-        factories += [ClaudeCodeFactory(), CodexFactory(), QwenCodeFactory()]
+        factories += [ClaudeCodeFactory(), CodexFactory(), QwenCodeFactory(), AntigravityFactory()]
         #endif
 
         return try AgentClientRegistry(factories: factories)

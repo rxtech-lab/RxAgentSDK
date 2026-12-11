@@ -22,6 +22,8 @@ actor ACPUpdateDecoder {
     private var thinkingBlockOpen = false
     /// Tool calls seen this turn, so an update for an unseen id can open one.
     private var liveToolCalls: Set<String> = []
+    /// Set false during `session/load` so replayed historical notifications never duplicate into the live transcript.
+    private var acceptingUpdates = true
 
     init(clientID: AgentClientID) {
         self.clientID = clientID
@@ -46,8 +48,12 @@ actor ACPUpdateDecoder {
 
     // MARK: - Notifications
 
+    func setAcceptingUpdates(_ accepting: Bool) {
+        self.acceptingUpdates = accepting
+    }
+
     func handleNotification(method: String, params: JSONValue) {
-        guard method == "session/update" else { return }
+        guard acceptingUpdates, method == "session/update" else { return }
         guard let update = params["update"]?.objectValue,
               let kind = update["sessionUpdate"]?.stringValue
         else { return }

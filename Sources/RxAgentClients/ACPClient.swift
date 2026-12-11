@@ -37,6 +37,8 @@ public struct ACPClient: AgentClient {
     /// so a level chosen mid-conversation applies from the next new session on.
     let effortEnvVar: String?
     let reasoningLevels: [AgentReasoningOption]
+    public let readTextFileCapability: Bool
+    public let writeTextFileCapability: Bool
 
     private let runtime: ACPRuntime
 
@@ -51,7 +53,9 @@ public struct ACPClient: AgentClient {
         modelEnvVar: String? = nil,
         effortEnvVar: String? = nil,
         reasoningLevels: [AgentReasoningOption] = [],
-        capabilities: AgentCapabilities = .acpDefaults
+        capabilities: AgentCapabilities = .acpDefaults,
+        readTextFileCapability: Bool = true,
+        writeTextFileCapability: Bool = true
     ) {
         let name = displayName ?? binaryFile.deletingPathExtension().lastPathComponent
         self.id = id ?? .acp(binaryFile.lastPathComponent)
@@ -62,6 +66,8 @@ public struct ACPClient: AgentClient {
         self.effortEnvVar = effortEnvVar
         self.reasoningLevels = reasoningLevels
         self.capabilities = capabilities
+        self.readTextFileCapability = readTextFileCapability
+        self.writeTextFileCapability = writeTextFileCapability
         self.runtime = ACPRuntime()
     }
 
@@ -74,7 +80,9 @@ public struct ACPClient: AgentClient {
         modelEnvVar: String? = nil,
         effortEnvVar: String? = nil,
         reasoningLevels: [AgentReasoningOption] = [],
-        capabilities: AgentCapabilities = .acpDefaults
+        capabilities: AgentCapabilities = .acpDefaults,
+        readTextFileCapability: Bool = true,
+        writeTextFileCapability: Bool = true
     ) {
         self.id = id ?? .acp(package)
         self.displayName = displayName
@@ -84,6 +92,8 @@ public struct ACPClient: AgentClient {
         self.effortEnvVar = effortEnvVar
         self.reasoningLevels = reasoningLevels
         self.capabilities = capabilities
+        self.readTextFileCapability = readTextFileCapability
+        self.writeTextFileCapability = writeTextFileCapability
         self.runtime = ACPRuntime()
     }
 
@@ -96,7 +106,9 @@ public struct ACPClient: AgentClient {
         modelEnvVar: String? = nil,
         effortEnvVar: String? = nil,
         reasoningLevels: [AgentReasoningOption] = [],
-        capabilities: AgentCapabilities = .acpDefaults
+        capabilities: AgentCapabilities = .acpDefaults,
+        readTextFileCapability: Bool = true,
+        writeTextFileCapability: Bool = true
     ) {
         self.id = id ?? .acp(package)
         self.displayName = displayName
@@ -106,6 +118,8 @@ public struct ACPClient: AgentClient {
         self.effortEnvVar = effortEnvVar
         self.reasoningLevels = reasoningLevels
         self.capabilities = capabilities
+        self.readTextFileCapability = readTextFileCapability
+        self.writeTextFileCapability = writeTextFileCapability
         self.runtime = ACPRuntime()
     }
 
@@ -118,7 +132,9 @@ public struct ACPClient: AgentClient {
         modelEnvVar: String? = nil,
         effortEnvVar: String? = nil,
         reasoningLevels: [AgentReasoningOption] = [],
-        capabilities: AgentCapabilities = .acpDefaults
+        capabilities: AgentCapabilities = .acpDefaults,
+        readTextFileCapability: Bool = true,
+        writeTextFileCapability: Bool = true
     ) {
         self.id = id
         self.displayName = displayName
@@ -128,6 +144,8 @@ public struct ACPClient: AgentClient {
         self.effortEnvVar = effortEnvVar
         self.reasoningLevels = reasoningLevels
         self.capabilities = capabilities
+        self.readTextFileCapability = readTextFileCapability
+        self.writeTextFileCapability = writeTextFileCapability
         self.runtime = ACPRuntime()
     }
 
@@ -136,7 +154,8 @@ public struct ACPClient: AgentClient {
     /// Whatever the host declared at `init`. Empty by default: ACP has no
     /// standard reasoning control, so the SDK cannot guess one agent's levels.
     public func availableReasoningLevels() async -> [AgentReasoningOption] {
-        reasoningLevels
+        let discovered = await runtime.discoveredReasoningLevels()
+        return discovered.isEmpty ? reasoningLevels : discovered
     }
 
     public func isAvailable() async -> Bool {
