@@ -14,6 +14,9 @@ let package = Package(
         .package(url: "https://github.com/nalexn/ViewInspector", from: "0.10.0"),
     ],
     targets: [
+        .target(name: "RxAgentManagement"),
+        .target(name: "AgentManagementUI", dependencies: ["RxAgentManagement"]),
+        .testTarget(name: "RxAgentManagementTests", dependencies: ["RxAgentManagement"]),
         // MARK: - Pure models & streaming reducers (all platforms)
 
         .target(name: "RxAgentCore"),
@@ -85,6 +88,8 @@ let package = Package(
                 "RxAgentBridge",
                 "RxAgentClients",
                 "RxAgentHarness",
+                "RxAgentManagement",
+                "AgentManagementUI",
                 "RxAgentSessions",
                 "RxAgentVoice",
                 "AgentVoiceUI",

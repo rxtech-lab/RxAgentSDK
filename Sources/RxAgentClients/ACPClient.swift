@@ -29,12 +29,8 @@ public struct ACPClient: AgentClient {
     /// Some agents select their model through an env var rather than a protocol
     /// field (e.g. `ANTHROPIC_MODEL`).
     let modelEnvVar: String?
-    /// ACP has no reasoning field, so an agent that has the dial at all takes it
-    /// through its own env var (e.g. `GEMINI_THINKING_LEVEL`). Set alongside
-    /// ``reasoningLevels``; without it a chosen level has nowhere to go.
-    ///
-    /// Read when the child is **spawned**, and the process outlives the turn —
-    /// so a level chosen mid-conversation applies from the next new session on.
+    /// Optional launch-time fallback for agents with a vendor-specific effort
+    /// environment variable. Native ACP selectors can change on pooled turns.
     let effortEnvVar: String?
     let reasoningLevels: [AgentReasoningOption]
 
@@ -133,10 +129,30 @@ public struct ACPClient: AgentClient {
 
     // MARK: - Availability
 
-    /// Whatever the host declared at `init`. Empty by default: ACP has no
-    /// standard reasoning control, so the SDK cannot guess one agent's levels.
     public func availableReasoningLevels() async -> [AgentReasoningOption] {
-        reasoningLevels
+        await availableReasoningLevels(
+            model: nil, workingDirectory: URL(filePath: FileManager.default.currentDirectoryPath)
+        )
+    }
+
+    public func availableReasoningLevels(model: String?, workingDirectory: URL) async -> [AgentReasoningOption] {
+        // Explicit host configuration keeps working for agents with a private
+        // launch-time control.
+        guard reasoningLevels.isEmpty, await isAvailable() else { return reasoningLevels }
+        let request = AgentSendRequest(
+            threadID: AgentThreadID(), prompt: "", workingDirectory: workingDirectory,
+            model: model, permissions: DenyAllPermissions()
+        )
+        return await withTaskGroup(of: [AgentReasoningOption].self) { group in
+            group.addTask { await runtime.probeReasoning(for: request, client: self) }
+            group.addTask {
+                try? await Task.sleep(for: .seconds(15))
+                return []
+            }
+            let levels = await group.next() ?? []
+            group.cancelAll()
+            return levels
+        }
     }
 
     public func isAvailable() async -> Bool {

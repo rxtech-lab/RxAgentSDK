@@ -49,7 +49,13 @@ public final class Agent {
     public var permissions: any PermissionResolving
     public var permissionMode: PermissionMode
     public var planMode: Bool
-    public var model: String?
+    public var model: String? {
+        didSet {
+            guard model != oldValue, activeClient.provider == .acp else { return }
+            availableReasoningLevels = []
+            Task { await refreshAvailableReasoningLevels() }
+        }
+    }
     /// Reasoning effort for the next turn, as the active client's own spelling —
     /// the `id` of one of ``availableReasoningLevels``. `nil` leaves the agent
     /// on its own default.
@@ -169,11 +175,12 @@ public final class Agent {
 
     public func select(_ clientID: AgentClientID) {
         guard clients.contains(where: { $0.id == clientID }) else { return }
-        activeClientID = clientID
         model = nil
+        activeClientID = clientID
         effort = nil
-        // The last client's models mean nothing to this one, and finding its own can take seconds.
+        // The new client's options can take time to discover.
         availableModels = []
+        availableReasoningLevels = []
         Task { await refreshClientOptions() }
     }
 
@@ -186,7 +193,12 @@ public final class Agent {
     }
 
     public func refreshAvailableReasoningLevels() async {
-        availableReasoningLevels = await activeClient.availableReasoningLevels()
+        let client = activeClient
+        let model = model
+        let directory = workingDirectory
+        let levels = await client.availableReasoningLevels(model: model, workingDirectory: directory)
+        guard !Task.isCancelled, client.id == activeClientID, model == self.model, directory == workingDirectory else { return }
+        availableReasoningLevels = levels
         // A level the new client does not offer would be rejected on send.
         if let effort, !availableReasoningLevels.contains(where: { $0.id == effort }) {
             self.effort = nil

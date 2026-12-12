@@ -90,6 +90,30 @@ struct MessageListScrollingSwiftUITests {
         #expect(host.rowFrame(at: 1)?.height == 200)
         #expect(host.rowFrame(at: 2)?.minY == 244)
     }
+
+    @Test("A row replaced in place keeps its height until it is measured")
+    func replacedRowKeepsItsHeight() async throws {
+        let model = ScrollingModel()
+        let host = MessageListTestHost(size: CGSize(width: 360, height: 420)) {
+            ScrollingHarness(model: model)
+        }
+        defer { host.close() }
+        model.isStreaming = false
+        model.messages = [.init(height: 44), .init(height: 120), .init(height: 60)]
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(host.rowFrame(at: 1)?.height == 120)
+
+        // Same content under a new identity. Check in the same update, before
+        // the new row's own measurement arrives.
+        model.messages[1] = .init(height: 120)
+        host.view.layoutSubtreeIfNeeded()
+        #expect(host.rowFrame(at: 1)?.height == 120)
+        #expect(host.rowFrame(at: 2)?.minY == 164)
+
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(host.rowFrame(at: 1)?.height == 120)
+        #expect(host.rowFrame(at: 2)?.minY == 164)
+    }
 }
 
 @MainActor @Observable

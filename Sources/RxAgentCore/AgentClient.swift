@@ -238,6 +238,9 @@ public protocol AgentClient: Sendable {
     /// ``AgentReasoningOption``.
     func availableReasoningLevels() async -> [AgentReasoningOption]
 
+    /// Levels available for a model in the given workspace.
+    func availableReasoningLevels(model: String?, workingDirectory: URL) async -> [AgentReasoningOption]
+
     func send(_ request: AgentSendRequest) -> AsyncStream<AgentEvent>
 
     /// User-initiated stop. Should cause the stream to end with `.turnEnded`
@@ -259,6 +262,9 @@ public extension AgentClient {
     func isAvailable() async -> Bool { true }
     func availableModels() async -> [AgentModelOption] { [] }
     func availableReasoningLevels() async -> [AgentReasoningOption] { [] }
+    func availableReasoningLevels(model: String?, workingDirectory: URL) async -> [AgentReasoningOption] {
+        await availableReasoningLevels()
+    }
     func endSession(thread: AgentThreadID) async {}
     func steer(turn: UUID, prompt: String, attachments: [AgentAttachment]) async -> Bool { false }
 }

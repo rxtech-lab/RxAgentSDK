@@ -16,6 +16,12 @@ actor ACPUpdateDecoder {
     private var permissions: (any PermissionResolving)?
     private var permissionMode: PermissionMode = .default
     private var startedAt = Date()
+    private var configUpdate: JSONValue?
+
+    func takeConfigUpdate() -> JSONValue? {
+        defer { configUpdate = nil }
+        return configUpdate
+    }
 
     private var messageOpen = false
     private var textBlockOpen = false
@@ -53,6 +59,9 @@ actor ACPUpdateDecoder {
         else { return }
 
         switch kind {
+        case "config_option_update":
+            configUpdate = .object(update)
+
         case "agent_message_chunk":
             let text = ACPToolNormalizer.text(from: update["content"])
             guard !text.isEmpty else { return }
