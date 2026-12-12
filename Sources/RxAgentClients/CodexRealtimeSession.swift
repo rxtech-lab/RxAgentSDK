@@ -118,8 +118,7 @@ extension CodexClient {
         onRequest: JSONRPCConnection.RequestHandler? = nil
     ) async throws -> CodexRealtimeSession {
         guard let binary = await resolveBinary() else { throw AgentError.binaryNotFound(name: "codex") }
-        var environment = await ShellEnvironment.shared.environment()
-        environment.merge(environmentOverrides) { _, new in new }
+        var environment = try await launchEnvironment()
         Self.bypassProxyForLoopback(&environment)
         try Task.checkCancellation()
         let process = try ManagedProcess.launch(executable: binary, arguments: launchArguments(),

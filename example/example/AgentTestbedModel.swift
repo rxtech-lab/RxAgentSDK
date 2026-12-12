@@ -63,6 +63,13 @@ actor NoteSink {
 @MainActor @Observable
 final class AgentTestbedModel {
     let agent: Agent
+    let clientManager: AgentClientManager
+    private(set) var clientSettingsFailed = false
+    private var appliedClientRevision: Int?
+    private(set) var discoveringClients = false
+    var usesManagedClients: Bool {
+        !Self.usesPreviewClient && !Self.usesQwenClient && !Self.usesQwenCodeClient
+    }
     let permissions = InteractivePermissionCoordinator()
     let noteSink = NoteSink()
 
@@ -114,6 +121,8 @@ final class AgentTestbedModel {
     }
 
     init() {
+        let manager = AgentClientManager()
+        clientManager = manager
         let workingDirectory = URL(filePath: FileManager.default.currentDirectoryPath)
         let sink = noteSink
 
@@ -158,7 +167,13 @@ final class AgentTestbedModel {
                 ),
             ]
         } else {
-            clients = [ClaudeCodeClient(), CodexClient()]
+            do {
+                clients = try manager.configuredClients()
+            } catch {
+                clients = [PreviewAgentClient(script: .failure)]
+                clientSettingsFailed = true
+                startupMessage = "Could not load agent clients: \(error.localizedDescription)"
+            }
         }
 
         agent = Agent(
@@ -190,6 +205,39 @@ final class AgentTestbedModel {
 
         Task { await startToolServer() }
         Task { await refreshSessions() }
+        if usesManagedClients {
+            discoveringClients = true
+            Task {
+                await clientManager.refresh(checkUpdates: false)
+                discoveringClients = false
+                applyClientSettings()
+            }
+        }
+    }
+
+    /// Retry on idle if discovery finished while a turn was running.
+    func applyClientSettings() {
+        guard usesManagedClients, !discoveringClients, !agent.phase.isBusy, agent.queuedTurns.isEmpty,
+              appliedClientRevision != clientManager.revision else { return }
+        do {
+            let previous = agent.thread.id
+            let clients = try clientManager.configuredClients()
+            if agent.replaceClients(clients) {
+                clientSettingsFailed = false
+                pastSessions = []
+                if previous != agent.thread.id {
+                    clearLog()
+                    agent.toolServer = nil
+                    Task { await startToolServer() }
+                }
+                Task { await refreshSessions() }
+                appliedClientRevision = clientManager.revision
+                startupMessage = nil
+            }
+        } catch {
+            clientSettingsFailed = true
+            startupMessage = "Could not load agent clients: \(error.localizedDescription)"
+        }
     }
 
     // MARK: Working directory
@@ -222,13 +270,21 @@ final class AgentTestbedModel {
     // MARK: History
 
     func refreshSessions() async {
-        pastSessions = await CLISessionStore.shared.summaries(for: agent.workingDirectory)
+        let directory = clientManager.activeAccountDirectory(for: .claude)
+        let store = directory.map { CLISessionStore(projectsDirectory: $0.appending(path: "projects")) } ?? .shared
+        let cwd = agent.workingDirectory
+        let sessions = await store.summaries(for: cwd)
+        guard directory == clientManager.activeAccountDirectory(for: .claude), cwd == agent.workingDirectory else { return }
+        pastSessions = sessions
     }
 
     func resume(_ summary: CLISessionSummary) async {
+        let directory = clientManager.activeAccountDirectory(for: .claude)
         let messages = await CLISessionStore.shared.load(file: summary.fileURL)
+        guard pastSessions.contains(summary), directory == clientManager.activeAccountDirectory(for: .claude) else { return }
         let thread = AgentThread()
-        thread.load(messages: messages, nativeSessionIDs: [.claudeCode: summary.id])
+        thread.load(messages: messages, nativeSessionIDs: [.claudeCode: summary.id],
+                    sessionScopes: directory.map { [.claudeCode: $0.standardizedFileURL.path] } ?? [:])
         agent.resume(thread)
         await startToolServer()
     }

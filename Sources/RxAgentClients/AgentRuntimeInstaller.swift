@@ -1,9 +1,10 @@
 #if os(macOS)
+import CryptoKit
 import Foundation
 import RxAgentProcess
 
-/// Installs the npm distributions in an RxCode-owned prefix, leaving system
-/// package-manager installations untouched.
+/// Installs native macOS distributions into the managed CLI directory. Older
+/// versions use npm. Install and update leave external installations untouched.
 public actor AgentRuntimeInstaller {
     public enum Runtime: String, Sendable {
         case claude
@@ -25,7 +26,7 @@ public actor AgentRuntimeInstaller {
 
         public var errorDescription: String? {
             switch self {
-            case .npmMissing: "npm was not found. Install Node.js first, then try again."
+            case .npmMissing: "This version requires npm. Choose a version with a native macOS download or install Node.js."
             case .invalidVersion: "Enter a version such as 1.2.3, or use latest."
             case .failed(let message): "Installation failed: \(message)"
             case .executableMissing: "The package installed, but its executable was not found."
@@ -33,27 +34,40 @@ public actor AgentRuntimeInstaller {
         }
     }
 
-    /// Snapshot of an in-flight install. `expectedBytes` comes from the npm
-    /// registry's `dist.unpackedSize`, so the fraction is an estimate.
+    /// Native transfers report compressed bytes. Legacy npm installs estimate
+    /// progress from unpacked files in the staging directory.
     public struct Progress: Sendable, Equatable {
         public enum Phase: Sendable, Equatable {
             case resolving
             case downloading
+            case verifying
             case finalizing
         }
 
         public var phase: Phase
         public var resolvedVersion: String?
-        public var downloadedBytes: Int64 = 0
+        public var downloadedBytes: Int64
         public var expectedBytes: Int64?
+        public var bytesPerSecond: Double?
+
+        public init(
+            phase: Phase, resolvedVersion: String? = nil, downloadedBytes: Int64 = 0,
+            expectedBytes: Int64? = nil, bytesPerSecond: Double? = nil
+        ) {
+            self.phase = phase
+            self.resolvedVersion = resolvedVersion
+            self.downloadedBytes = downloadedBytes
+            self.expectedBytes = expectedBytes
+            self.bytesPerSecond = bytesPerSecond
+        }
 
         public var fraction: Double? {
             switch phase {
-            case .resolving: return nil
+            case .resolving, .verifying: return nil
             case .finalizing: return 1
             case .downloading:
                 guard let expectedBytes, expectedBytes > 0 else { return nil }
-                return min(Double(downloadedBytes) / Double(expectedBytes), 0.95)
+                return min(Double(downloadedBytes) / Double(expectedBytes), 1)
             }
         }
     }
@@ -66,6 +80,9 @@ public actor AgentRuntimeInstaller {
     }
 
     public func uninstall(_ runtime: Runtime) throws {
+        guard inFlight[runtime] == nil else {
+            throw InstallError.failed("Wait for installation to finish before removing the runtime.")
+        }
         let root = URL(fileURLWithPath: Self.executablePath(for: runtime))
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         if FileManager.default.fileExists(atPath: root.path) {
@@ -75,22 +92,25 @@ public actor AgentRuntimeInstaller {
 
     /// Installs in flight, so a second request for the same runtime waits for
     /// the first instead of racing it into the same folder.
-    private var inFlight: [Runtime: Task<Void, Error>] = [:]
+    private var inFlight: [Runtime: (version: String, task: Task<Void, Error>)] = [:]
 
-    /// Installs `runtime` as a tracked, cancellable item in the Downloads window.
+    /// Install a selected release or update the managed copy to `latest`.
     public func install(
         _ runtime: Runtime,
         version: String,
         progress: (@Sendable (Progress) -> Void)? = nil
     ) async throws {
         if let running = inFlight[runtime] {
-            try await running.value
+            guard running.version == version else {
+                throw InstallError.failed("Another version is already being installed.")
+            }
+            try await running.task.value
             return
         }
         let task = Task {
             try await self.performInstall(runtime, version: version, progress: progress)
         }
-        inFlight[runtime] = task
+        inFlight[runtime] = (version, task)
         defer { inFlight[runtime] = nil }
         try await withTaskCancellationHandler {
             try await task.value
@@ -105,23 +125,15 @@ public actor AgentRuntimeInstaller {
         progress: (@Sendable (Progress) -> Void)? = nil
     ) async throws {
         let requested = version.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard requested == "latest" || requested.range(
-            of: #"^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?$"#,
-            options: .regularExpression
-        ) != nil else { throw InstallError.invalidVersion }
-
+        guard requested == "latest" || AgentVersionCatalog.isValid(requested) else {
+            throw InstallError.invalidVersion
+        }
+        try Task.checkCancellation()
         progress?(Progress(phase: .resolving))
-        let manifest = await Self.packageManifest(runtime.package, version: requested)
-        let resolvedVersion = manifest?.version ?? (requested == "latest" ? nil : requested)
+        let manifest = try await Self.packageManifest(runtime.package, version: requested)
+        let resolvedVersion = manifest.version ?? (requested == "latest" ? nil : requested)
 
-        let shellPath = await ShellEnvironment.shared.environment()["PATH"] ?? ""
-        let path = [shellPath, "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", ProcessInfo.processInfo.environment["PATH"] ?? ""]
-            .filter { !$0.isEmpty }.joined(separator: ":")
-        guard let npm = path.split(separator: ":")
-            .map({ URL(fileURLWithPath: String($0)).appendingPathComponent("npm").path })
-            .first(where: { FileManager.default.isExecutableFile(atPath: $0) })
-        else { throw InstallError.npmMissing }
-
+        try Task.checkCancellation()
         let root = URL(fileURLWithPath: Self.executablePath(for: runtime))
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let staging = root.deletingLastPathComponent()
@@ -130,6 +142,103 @@ public actor AgentRuntimeInstaller {
             .appendingPathComponent("\(runtime.rawValue)-backup-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: staging) }
+
+        if let archive = manifest.archive {
+            try await installNative(runtime, archive: archive, staging: staging, version: resolvedVersion, progress: progress)
+        } else {
+            try await installLegacy(runtime, requested: resolvedVersion ?? requested, staging: staging, manifest: manifest, progress: progress)
+        }
+        try Task.checkCancellation()
+        let installedBinary = staging.appendingPathComponent("node_modules/.bin/\(runtime.rawValue)").path
+        guard FileManager.default.isExecutableFile(atPath: installedBinary) else {
+            throw InstallError.executableMissing
+        }
+        progress?(Progress(
+            phase: .finalizing,
+            resolvedVersion: resolvedVersion,
+            downloadedBytes: Self.directorySize(staging),
+            expectedBytes: manifest.unpackedSize
+        ))
+        if FileManager.default.fileExists(atPath: root.path) {
+            try FileManager.default.moveItem(at: root, to: backup)
+        }
+        do {
+            try FileManager.default.moveItem(at: staging, to: root)
+            try? FileManager.default.removeItem(at: backup)
+        } catch {
+            if FileManager.default.fileExists(atPath: backup.path) {
+                try? FileManager.default.moveItem(at: backup, to: root)
+            }
+            throw error
+        }
+    }
+
+    private func installNative(
+        _ runtime: Runtime, archive: Archive, staging: URL, version: String?,
+        progress: (@Sendable (Progress) -> Void)?
+    ) async throws {
+        let file = staging.appending(path: "download.tgz")
+        defer { try? FileManager.default.removeItem(at: file) }
+        try await AgentArchiveTransfer.download(archive.url, to: file) { received, expected, speed in
+            progress?(Progress(
+                phase: .downloading, resolvedVersion: version, downloadedBytes: received,
+                expectedBytes: expected, bytesPerSecond: speed
+            ))
+        }
+        progress?(Progress(phase: .verifying, resolvedVersion: version))
+        try await Self.unpackNative(runtime, file: file, integrity: archive.integrity, staging: staging)
+    }
+
+    static func unpackNative(_ runtime: Runtime, file: URL, integrity: String, staging: URL) async throws {
+        let data = try Data(contentsOf: file, options: .mappedIfSafe)
+        guard "sha512-" + Data(SHA512.hash(data: data)).base64EncodedString() == integrity else {
+            throw InstallError.failed("The package checksum did not match.")
+        }
+        try Task.checkCancellation()
+        let tar = try ManagedProcess.launch(
+            executable: "/usr/bin/tar", arguments: ["-xzf", file.path, "-C", staging.path, "package"],
+            environment: ["PATH": "/usr/bin:/bin"], workingDirectory: staging.path
+        )
+        tar.closeStdin()
+        let exit = await withTaskCancellationHandler {
+            await tar.waitForExit()
+        } onCancel: {
+            Task { await tar.terminate() }
+        }
+        try Task.checkCancellation()
+        guard exit == 0 else { throw InstallError.failed("Could not unpack the macOS package.") }
+        #if arch(arm64)
+        let triple = "aarch64-apple-darwin"
+        #else
+        let triple = "x86_64-apple-darwin"
+        #endif
+        let vendor = "package/vendor/\(triple)"
+        let candidates = runtime == .claude ? ["package/claude"] : ["\(vendor)/bin/codex", "\(vendor)/codex/codex"]
+        let root = staging.resolvingSymlinksInPath().appendingPathComponent("package").path + "/"
+        guard let binary = candidates.first(where: { candidate in
+            let file = staging.appendingPathComponent(candidate).resolvingSymlinksInPath()
+            return file.path.hasPrefix(root) && FileManager.default.isExecutableFile(atPath: file.path)
+        }) else {
+            throw InstallError.executableMissing
+        }
+        let bin = staging.appendingPathComponent("node_modules/.bin")
+        try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(atPath: bin.appendingPathComponent(runtime.rawValue).path,
+                                                  withDestinationPath: "../../\(binary)")
+    }
+
+    private func installLegacy(
+        _ runtime: Runtime, requested: String, staging: URL, manifest: PackageManifest,
+        progress: (@Sendable (Progress) -> Void)?
+    ) async throws {
+        let resolvedVersion = manifest.version
+        let shellPath = await ShellEnvironment.shared.environment()["PATH"] ?? ""
+        let path = [shellPath, "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", ProcessInfo.processInfo.environment["PATH"] ?? ""]
+            .filter { !$0.isEmpty }.joined(separator: ":")
+        guard let npm = path.split(separator: ":")
+            .map({ URL(fileURLWithPath: String($0)).appendingPathComponent("npm").path })
+            .first(where: { FileManager.default.isExecutableFile(atPath: $0) })
+        else { throw InstallError.npmMissing }
 
         let process = Process()
         process.executableURL = URL(fileURLWithPath: npm)
@@ -146,21 +255,22 @@ public actor AgentRuntimeInstaller {
             continuation.finish()
         }
         try process.run()
-        progress?(Progress(phase: .downloading, resolvedVersion: resolvedVersion, expectedBytes: manifest?.unpackedSize))
+        progress?(Progress(phase: .downloading, resolvedVersion: resolvedVersion, expectedBytes: manifest.unpackedSize))
+        let started = Date()
         let monitor = Task.detached {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(300))
                 guard !Task.isCancelled else { break }
+                let size = Self.directorySize(staging)
+                let elapsed = Date().timeIntervalSince(started)
                 progress?(Progress(
-                    phase: .downloading,
-                    resolvedVersion: resolvedVersion,
-                    downloadedBytes: Self.directorySize(staging),
-                    expectedBytes: manifest?.unpackedSize
+                    phase: .downloading, resolvedVersion: resolvedVersion, downloadedBytes: size,
+                    expectedBytes: manifest.unpackedSize, bytesPerSecond: elapsed > 0 ? Double(size) / elapsed : nil
                 ))
             }
         }
         // Cancelling ends npm, which closes its output and ends the wait.
-        nonisolated(unsafe) let running = process
+        let running = process
         let data = await withTaskCancellationHandler {
             let data = await Task.detached { output.fileHandleForReading.readDataToEndOfFile() }.value
             for await _ in completion { break }
@@ -175,40 +285,25 @@ public actor AgentRuntimeInstaller {
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? "npm exited with status \(process.terminationStatus)"
             throw InstallError.failed(String(message.suffix(500)))
         }
-        let installedBinary = staging.appendingPathComponent("node_modules/.bin/\(runtime.rawValue)").path
-        guard FileManager.default.isExecutableFile(atPath: installedBinary) else {
-            throw InstallError.executableMissing
-        }
-        progress?(Progress(
-            phase: .finalizing,
-            resolvedVersion: resolvedVersion,
-            downloadedBytes: Self.directorySize(staging),
-            expectedBytes: manifest?.unpackedSize
-        ))
-        if FileManager.default.fileExists(atPath: root.path) {
-            try FileManager.default.moveItem(at: root, to: backup)
-        }
-        do {
-            try FileManager.default.moveItem(at: staging, to: root)
-            try? FileManager.default.removeItem(at: backup)
-        } catch {
-            if FileManager.default.fileExists(atPath: backup.path) {
-                try? FileManager.default.moveItem(at: backup, to: root)
-            }
-            throw error
-        }
+    }
+
+    private struct Archive {
+        let url: URL
+        let integrity: String
     }
 
     private struct PackageManifest: Sendable {
         let version: String?
         let unpackedSize: Int64?
+        let archive: Archive?
     }
 
-    /// Best-effort registry lookup used only for progress display. Both CLIs
-    /// ship a thin wrapper plus a per-platform binary package, so the expected
-    /// size includes the optional dependency matching this Mac.
-    private static func packageManifest(_ package: String, version: String) async -> PackageManifest? {
-        guard let root = await registryDocument(package, version: version) else { return nil }
+    /// Older releases lack a platform package and use the legacy installer.
+    private static func packageManifest(_ package: String, version: String) async throws -> PackageManifest {
+        guard let root = await registryDocument(package, version: version) else {
+            throw InstallError.failed("Could not load the release metadata for \(package)@\(version).")
+        }
+        var archive: Archive?
         var size = (root.dist?["unpackedSize"] as? NSNumber)?.int64Value
         #if arch(arm64)
         let platform = "darwin-arm64"
@@ -216,17 +311,22 @@ public actor AgentRuntimeInstaller {
         let platform = "darwin-x64"
         #endif
         if let optional = root.object["optionalDependencies"] as? [String: String],
-           let (name, spec) = optional.first(where: { $0.key.hasSuffix(platform) }),
-           let target = aliasTarget(name: name, spec: spec),
-           let binary = await registryDocument(target.name, version: target.version),
-           let binarySize = (binary.dist?["unpackedSize"] as? NSNumber)?.int64Value {
-            size = (size ?? 0) + binarySize
+           let (name, spec) = optional.first(where: { $0.key.hasSuffix(platform) }) {
+            guard let target = aliasTarget(name: name, spec: spec),
+                  let binary = await registryDocument(target.name, version: target.version),
+                  let address = binary.dist?["tarball"] as? String, let url = URL(string: address),
+                  url.scheme == "https", url.host == "registry.npmjs.org",
+                  let integrity = binary.dist?["integrity"] as? String else {
+                throw InstallError.failed("Could not resolve the native macOS download.")
+            }
+            size = (binary.dist?["unpackedSize"] as? NSNumber)?.int64Value
+            archive = Archive(url: url, integrity: integrity)
         }
-        return PackageManifest(version: root.object["version"] as? String, unpackedSize: size)
+        return PackageManifest(version: root.object["version"] as? String, unpackedSize: size, archive: archive)
     }
 
     /// Resolves `npm:@scope/pkg@1.2.3` aliases (used by Codex) to name/version.
-    private static func aliasTarget(name: String, spec: String) -> (name: String, version: String)? {
+    static func aliasTarget(name: String, spec: String) -> (name: String, version: String)? {
         guard spec.hasPrefix("npm:") else { return (name, spec) }
         let target = spec.dropFirst(4)
         guard let at = target.lastIndex(of: "@"), at != target.startIndex else { return nil }
@@ -267,5 +367,4 @@ public actor AgentRuntimeInstaller {
         return total
     }
 }
-
 #endif

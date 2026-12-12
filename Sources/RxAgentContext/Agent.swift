@@ -128,6 +128,7 @@ public final class Agent {
 
     @ObservationIgnored private var currentTurn: Task<Void, Never>?
     @ObservationIgnored private var currentTurnID: UUID?
+    @ObservationIgnored private var clientRevision = 0
     /// The previous turn's client-side teardown, still in flight after a stop.
     ///
     /// ``stop()`` flips the phase to idle at once so the UI answers, but the
@@ -173,6 +174,42 @@ public final class Agent {
 
     // MARK: Client selection
 
+    /// Replace the configured clients. If a participant's account changed,
+    /// start a fresh thread so history and resume IDs stay with their owner.
+    /// Returns false for empty or duplicate IDs and while work is pending.
+    /// Fresh connections may have the same client IDs but different credentials.
+    @discardableResult
+    public func replaceClients(_ replacements: [any AgentClient]) -> Bool {
+        guard let first = replacements.first, !phase.isBusy, currentTurnID == nil, queuedTurns.isEmpty,
+              Set(replacements.map(\.id)).count == replacements.count else { return false }
+        let previous = teardown
+        let retired = clients
+        let threadID = thread.id
+        let activeScope = activeClient.sessionScope
+        if replacements.contains(where: { !thread.accepts($0) }) {
+            newThread()
+            draftAttachments = []
+            state = AgentStateValues()
+            toolServer = nil
+        }
+        teardown = Task {
+            await previous?.value
+            for client in retired { await client.endSession(thread: threadID) }
+        }
+        clientRevision += 1
+        clients = replacements
+        if !replacements.contains(where: { $0.id == activeClientID }) {
+            select(first.id)
+        } else if activeScope != activeClient.sessionScope {
+            select(activeClientID)
+        } else {
+            availableModels = []
+            availableReasoningLevels = []
+            Task { await refreshClientOptions() }
+        }
+        return true
+    }
+
     public func select(_ clientID: AgentClientID) {
         guard clients.contains(where: { $0.id == clientID }) else { return }
         model = nil
@@ -185,19 +222,22 @@ public final class Agent {
     }
 
     public func refreshAvailableModels() async {
+        let revision = clientRevision
         let clientID = activeClientID
         let models = await activeClient.availableModels()
         // The user may have switched clients while this one was answering.
-        guard clientID == activeClientID else { return }
+        guard clientID == activeClientID, revision == clientRevision else { return }
         availableModels = models
     }
 
     public func refreshAvailableReasoningLevels() async {
+        let revision = clientRevision
         let client = activeClient
         let model = model
         let directory = workingDirectory
         let levels = await client.availableReasoningLevels(model: model, workingDirectory: directory)
-        guard !Task.isCancelled, client.id == activeClientID, model == self.model, directory == workingDirectory else { return }
+        guard !Task.isCancelled, client.id == activeClientID, revision == clientRevision,
+              model == self.model, directory == workingDirectory else { return }
         availableReasoningLevels = levels
         // A level the new client does not offer would be rejected on send.
         if let effort, !availableReasoningLevels.contains(where: { $0.id == effort }) {
@@ -221,7 +261,12 @@ public final class Agent {
         lastError = nil
     }
 
+    /// A transcript from a different account cannot replace this conversation.
     public func resume(_ thread: AgentThread) {
+        guard clients.allSatisfy({ thread.accepts($0) }) else {
+            lastError = .agentReported("Switch to the account that owns this conversation to resume it.")
+            return
+        }
         stop()
         self.thread = thread
         lastError = nil
@@ -282,13 +327,14 @@ public final class Agent {
             return
         }
         let client = activeClient
+        let originalThread = thread
         Task { [weak self] in
             let steered = await client.steer(
                 turn: turnID,
                 prompt: turn.text,
                 attachments: turn.attachments
             )
-            guard let self else { return }
+            guard let self, self.thread === originalThread else { return }
             if steered {
                 self.thread.appendUserMessage(turn.text, attachments: turn.attachments)
                 return
@@ -320,6 +366,12 @@ public final class Agent {
         }
 
         let client = activeClient
+        // Hosts can also load history directly into the current thread.
+        guard thread.accepts(client) else {
+            lastError = .agentReported("Switch to the account that owns this conversation or start a new one.")
+            return
+        }
+        thread.bind(client)
         let turnID = UUID()
         currentTurnID = turnID
         lastError = nil

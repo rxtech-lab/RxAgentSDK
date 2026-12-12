@@ -62,6 +62,32 @@ struct CLIModelCatalogTests {
         #expect(fixture.launches == 1)
     }
 
+    @Test("Two sign-ins for one installation use separate model catalogs")
+    func accountCatalogs() async throws {
+        let fixture = try Fixture("""
+        import os
+        for line in sys.stdin:
+            request = json.loads(line)
+            if 'request_id' in request:
+                model = os.path.basename(os.environ['CLAUDE_CONFIG_DIR'])
+                result = {'request_id': request['request_id'], 'response': {'models': [{'value': model}]}}
+                print(json.dumps({'type': 'control_response', 'response': result}), flush=True)
+            elif 'id' in request:
+                model = os.path.basename(os.environ['CODEX_HOME'])
+                result = {'data': [{'id': model}]} if request['method'] == 'model/list' else {}
+                print(json.dumps({'id': request['id'], 'result': result}), flush=True)
+        """)
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        for name in ["work", "personal", "work"] {
+            let directory = fixture.root.appending(path: name)
+            let claude = ClaudeCodeClient(binaryPath: fixture.binary.path, accountDirectory: directory)
+            let codex = CodexClient(binaryPath: fixture.binary.path, accountDirectory: directory)
+            #expect(await claude.availableModels().map(\.id) == [name])
+            #expect(await codex.availableModels().map(\.id) == [name])
+        }
+        #expect(fixture.launches == 4)
+    }
+
     @Test("A CLI that can't answer gets the fallback, and is asked again next time")
     func failureFallsBackAndIsNotKept() async throws {
         let fixture = try Fixture("sys.exit(1)")

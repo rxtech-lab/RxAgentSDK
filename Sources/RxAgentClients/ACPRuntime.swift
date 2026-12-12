@@ -64,14 +64,14 @@ actor ACPRuntime {
         entries.removeValue(forKey: request.threadID)
 
         let (executable, baseArguments) = client.resolvedLaunch()
-        var overrides = client.environmentOverrides
+        var overrides = [String: String]()
         if let variable = client.modelEnvVar, let model = request.model {
             overrides[variable] = model
         }
         if let variable = client.effortEnvVar, let effort = request.effort {
             overrides[variable] = effort
         }
-        let environment = await ShellEnvironment.shared.environment(overrides: overrides)
+        let environment = await client.launchEnvironment(extra: overrides)
 
         let process = try ManagedProcess.launch(
             executable: executable,
@@ -99,8 +99,8 @@ actor ACPRuntime {
                 "protocolVersion": .number(1),
                 "clientCapabilities": .object([
                     "fs": .object([
-                        "readTextFile": .bool(true),
-                        "writeTextFile": .bool(true),
+                        "readTextFile": .bool(client.readTextFileCapability),
+                        "writeTextFile": .bool(client.writeTextFileCapability),
                     ]),
                 ]),
             ]))
@@ -124,10 +124,25 @@ actor ACPRuntime {
                 supportsHTTP: supportsHTTP,
                 supportsSSE: supportsSSE
             )
-            let newResult = try await connection.request("session/new", params: .object([
+            let params = JSONValue.object([
                 "cwd": .string(request.workingDirectory.path),
                 "mcpServers": .array(mcpServers),
-            ]))
+            ])
+            let newResult: JSONValue
+            do {
+                newResult = try await connection.request("session/new", params: params)
+            } catch let error as JSONRPCConnection.JSONRPCError where error.code == -32000 {
+                // Some agents require authentication on each new process.
+                // Retry once, only for an explicitly chosen, still-advertised
+                // agent flow. Terminal and environment methods stay interactive.
+                guard let method = client.authenticationMethodID,
+                      ACPAuthMethod.parse(initializeResult: initResult).contains(where: {
+                          $0.id == method && $0.kind == .agent
+                      })
+                else { throw AgentError.agentReported("Sign in to \(client.displayName) before starting a chat.") }
+                try await connection.request("authenticate", params: .object(["methodId": .string(method)]))
+                newResult = try await connection.request("session/new", params: params)
+            }
 
             guard let agentSessionID = newResult["sessionId"]?.stringValue else {
                 await connection.close()
