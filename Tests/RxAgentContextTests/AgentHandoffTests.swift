@@ -6,15 +6,17 @@ import RxAgentCore
 
 private final class HandoffClient: AgentClient, Sendable {
     let id: AgentClientID
+    let sessionScope: String?
     let displayName = "Test agent"
     let provider: AgentProvider = .codex
     let capabilities = AgentCapabilities.codexDefaults
     let requests = Mutex<[AgentSendRequest]>([])
     let recordsSession: Bool
 
-    init(_ id: AgentClientID, recordsSession: Bool = true) {
+    init(_ id: AgentClientID, recordsSession: Bool = true, sessionScope: String? = nil) {
         self.id = id
         self.recordsSession = recordsSession
+        self.sessionScope = sessionScope
     }
 
     func send(_ request: AgentSendRequest) -> AsyncStream<AgentEvent> {
@@ -92,6 +94,65 @@ struct AgentHandoffTests {
         agent.send("Use that title")
         await finish(agent)
         #expect(b.requests.withLock { $0[0].contextText.contains("The title is Hello World") })
+    }
+
+    @Test("Changing accounts separates transcripts and native sessions")
+    func replacingAccount() async throws {
+        let work = HandoffClient("codex", sessionScope: "work")
+        let home = HandoffClient("codex", sessionScope: "home")
+        let agent = Agent(clients: [work])
+        agent.send("Work details")
+        await finish(agent)
+        let workThread = agent.thread
+        #expect(workThread.sessionScopes[work.id] == "work")
+        agent.model = "work-model"
+        agent.effort = "high"
+        #expect(agent.replaceClients([home]))
+        #expect(agent.thread !== workThread)
+        #expect(agent.activeClientID == home.id)
+        #expect(agent.model == nil)
+        #expect(agent.effort == nil)
+        agent.resume(workThread)
+        #expect(agent.lastError != nil)
+        #expect(agent.thread.messages.isEmpty)
+        agent.send("Home details")
+        await finish(agent)
+        let request = try #require(home.requests.withLock { $0.first })
+        #expect(request.resumeSessionID == nil)
+        #expect(request.history.isEmpty)
+        #expect(request.contextText.isEmpty)
+        #expect(agent.replaceClients([work]))
+        agent.resume(workThread)
+        #expect(agent.thread === workThread)
+        #expect(agent.thread.resumeID(for: work.id) == "session-codex")
+    }
+
+    @Test("Reloaded sessions require a matching account after disabling and re-enabling a client")
+    func accountScopeRestoredFromHistory() {
+        let work = HandoffClient("a", sessionScope: "work")
+        let home = HandoffClient("a")
+        let other = HandoffClient("b")
+        let agent = Agent(clients: [work, other])
+        let history = AgentThread()
+        history.load(messages: [], nativeSessionIDs: [work.id: "saved-a"], sessionScopes: [work.id: "work"])
+        agent.resume(history)
+        #expect(agent.thread === history)
+        #expect(agent.replaceClients([work, HandoffClient("b", sessionScope: "personal")]))
+        #expect(agent.thread === history)
+        #expect(agent.replaceClients([other]))
+        #expect(agent.replaceClients([other, home]))
+        #expect(agent.thread !== history)
+        #expect(agent.thread.resumeID(for: home.id) == nil)
+    }
+
+    @Test("Switching from the default account before a session ID arrives separates the conversation")
+    func accountChangeWithoutNativeSession() async {
+        let client = HandoffClient("a", recordsSession: false)
+        let agent = Agent(clients: [client])
+        agent.send("First draft")
+        await finish(agent)
+        #expect(agent.replaceClients([HandoffClient("a", sessionScope: "work")]))
+        #expect(agent.thread.messages.isEmpty)
     }
 
     @Test("Reloaded native sessions receive the saved conversation before resuming")

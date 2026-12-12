@@ -24,8 +24,10 @@ public struct CodexClient: AgentClient {
     public let displayName: String
     public var provider: AgentProvider { .codex }
     public let capabilities: AgentCapabilities
+    public var sessionScope: String? { accountDirectory?.standardizedFileURL.path }
 
     let binaryPath: String?
+    let accountDirectory: URL?
     let approvalPolicy: CodexApprovalPolicy
     let sandbox: CodexSandboxMode
     /// TOML `key=value` entries. Each is passed with its own `-c` flag.
@@ -39,6 +41,7 @@ public struct CodexClient: AgentClient {
         id: AgentClientID = .codex,
         displayName: String = "Codex",
         binaryPath: String? = nil,
+        accountDirectory: URL? = nil,
         approvalPolicy: CodexApprovalPolicy = .onRequest,
         sandbox: CodexSandboxMode = .workspaceWrite,
         configOverrides: [String] = [],
@@ -49,6 +52,7 @@ public struct CodexClient: AgentClient {
         self.id = id
         self.displayName = displayName
         self.binaryPath = binaryPath
+        self.accountDirectory = accountDirectory
         self.approvalPolicy = approvalPolicy
         self.sandbox = sandbox
         self.configOverrides = configOverrides
@@ -62,17 +66,21 @@ public struct CodexClient: AgentClient {
 
     func resolveBinary() async -> String? {
         if let binaryPath { return binaryPath }
-        return await ShellEnvironment.shared.findBinary(named: "codex")
+        return await NativeAgentRuntime(.codex).executablePath()
+    }
+
+    func launchEnvironment() async throws -> [String: String] {
+        try await NativeAgentRuntime(.codex, accountDirectory: accountDirectory)
+            .environment(overrides: environmentOverrides)
     }
 
     /// What the installed CLI reports for the user's account, or ``fallbackModels``
     /// if it isn't installed or can't answer. May launch the CLI, which can take seconds.
     public func availableModels() async -> [AgentModelOption] {
         guard let binary = await resolveBinary() else { return fallbackModels }
-        var environment = await ShellEnvironment.shared.environment()
-        environment.merge(environmentOverrides) { _, new in new }
+        guard let environment = try? await launchEnvironment() else { return fallbackModels }
         let arguments = launchArguments()
-        let key = "codex|\(binary)|\(arguments)|\(environmentOverrides.sorted { $0.key < $1.key })"
+        let key = "codex|\(sessionScope ?? "")|\(binary)|\(arguments)|\(environmentOverrides.sorted { $0.key < $1.key })"
         return await CLIModelCatalog.models(key: key, fallback: fallbackModels) { [environment] in
             try await CodexModelList.discover(binary: binary, arguments: arguments, environment: environment)
         }
@@ -123,16 +131,13 @@ public struct CodexClient: AgentClient {
 
         let arguments = launchArguments(mcpOverrides: mcp.overrides, effort: request.effort)
 
-        // `mcp.environment` carries the bearer tokens the `-c` overrides name via
-        // `bearer_token_env_var`; without merging it in, an authenticated HTTP
-        // MCP server gets a config pointing at a variable that does not exist.
-        var environment = await ShellEnvironment.shared.environment()
-        environment.merge(environmentOverrides) { _, new in new }
-        environment.merge(mcp.environment) { _, new in new }
-        Self.bypassProxyForLoopback(&environment)
-        guard !Task.isCancelled else { return finishCancelled(continuation) }
         let process: ManagedProcess
         do {
+            var environment = try await launchEnvironment()
+            // Include bearer tokens named by the MCP bearer_token_env_var overrides.
+            environment.merge(mcp.environment) { _, new in new }
+            Self.bypassProxyForLoopback(&environment)
+            guard !Task.isCancelled else { return finishCancelled(continuation) }
             process = try ManagedProcess.launch(
                 executable: binary,
                 arguments: arguments,

@@ -1,8 +1,7 @@
 import XCTest
 
-/// Drives the real app against ``PreviewAgentClient``, so the whole stack —
-/// Agent, transcript reducer, MessageList, markdown renderer — is exercised
-/// without spawning a CLI or spending tokens.
+/// Chat tests use PreviewAgentClient. The client settings test checks local
+/// installation discovery without starting a chat or changing accounts.
 final class ExampleUITests: XCTestCase {
 
     private func launchApp() -> XCUIApplication {
@@ -14,6 +13,54 @@ final class ExampleUITests: XCTestCase {
 
     override func setUpWithError() throws {
         continueAfterFailure = false
+    }
+
+    /// Open and cancel the real settings sheets without installing a client
+    /// or changing any account. Local CLI discovery runs asynchronously.
+    @MainActor
+    func testClientSettings() throws {
+        let app = XCUIApplication()
+        app.launch()
+        let manage = app.buttons["manageAgentClients"]
+        XCTAssertTrue(manage.waitForExistence(timeout: 10))
+        let enabled = NSPredicate(format: "enabled == true")
+        let ready = XCTNSPredicateExpectation(predicate: enabled, object: manage)
+        XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 45), .completed)
+        app.activate()
+        XCTAssertTrue(app.wait(for: .runningForeground, timeout: 5))
+        manage.click()
+        XCTAssertTrue(app.staticTexts["Agent Clients"].waitForExistence(timeout: 10))
+        // Installed clients depend on the machine running the test.
+        let accounts = app.buttons["accounts-codex"]
+        if accounts.waitForExistence(timeout: 3) {
+            accounts.click()
+            let manageAccounts = app.buttons["Manage Accounts…"]
+            XCTAssertTrue(manageAccounts.waitForExistence(timeout: 5))
+            manageAccounts.click()
+            XCTAssertTrue(app.staticTexts["Codex Accounts"].waitForExistence(timeout: 5))
+            app.buttons["Add Account"].firstMatch.click()
+            let name = app.textFields["Account name"]
+            XCTAssertTrue(name.waitForExistence(timeout: 5))
+            let signIn = app.buttons["Sign In"].firstMatch
+            XCTAssertFalse(signIn.isEnabled)
+            name.click()
+            name.typeText("Work")
+            XCTAssertTrue(signIn.isEnabled)
+            app.buttons["Cancel"].firstMatch.click()
+            XCTAssertTrue(name.waitForNonExistence(timeout: 5))
+            app.typeKey(.return, modifierFlags: [])
+            XCTAssertTrue(app.staticTexts["Codex Accounts"].waitForNonExistence(timeout: 5))
+        }
+        let custom = app.buttons["Add Custom Client"]
+        XCTAssertTrue(custom.waitForExistence(timeout: 5))
+        custom.click()
+        let add = app.buttons["Add Client"]
+        XCTAssertTrue(add.waitForExistence(timeout: 5))
+        XCTAssertFalse(add.isEnabled)
+        app.buttons["Cancel"].firstMatch.click()
+        XCTAssertTrue(add.waitForNonExistence(timeout: 5))
+        app.buttons["Done"].firstMatch.click()
+        XCTAssertTrue(custom.waitForNonExistence(timeout: 5))
     }
 
     func testComposerSendsAndAssistantReplies() throws {

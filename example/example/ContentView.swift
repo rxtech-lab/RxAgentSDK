@@ -9,6 +9,7 @@ struct ContentView: View {
     @Bindable private var agent: Agent
 
     @State private var isChoosingDirectory = false
+    @State private var showingClients = false
     @State private var sidebar: SidebarTab = .sessions
 
     init(model: AgentTestbedModel) {
@@ -40,8 +41,15 @@ struct ContentView: View {
 
                 // The whole point of the SDK: one line for a working chat surface.
                 AgentChatView(agent: model.agent)
+                    .disabled(model.clientSettingsFailed)
             }
             .toolbar { toolbarContent }
+        }
+        .sheet(isPresented: $showingClients, onDismiss: model.applyClientSettings) {
+            AgentClientSettingsView(manager: model.clientManager)
+        }
+        .onChange(of: agent.phase) { _, phase in
+            if !phase.isBusy && !showingClients { model.applyClientSettings() }
         }
         .fileImporter(
             isPresented: $isChoosingDirectory,
@@ -154,6 +162,19 @@ struct ContentView: View {
 
     @ToolbarContentBuilder
     private var toolbarContent: some ToolbarContent {
+        if model.usesManagedClients {
+            ToolbarItem {
+                Button {
+                    showingClients = true
+                } label: {
+                    Label("Manage Clients", systemImage: "slider.horizontal.3")
+                }
+                .help("Manage agent clients and accounts")
+                .accessibilityIdentifier("manageAgentClients")
+                .disabled(model.discoveringClients || agent.phase.isBusy || !agent.queuedTurns.isEmpty)
+            }
+        }
+
         ToolbarItem(placement: .navigation) {
             Picker("Mode", selection: $agent.permissionMode) {
                 ForEach(PermissionMode.allCases, id: \.self) { mode in

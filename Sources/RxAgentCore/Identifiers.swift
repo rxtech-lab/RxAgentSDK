@@ -23,6 +23,8 @@ public struct AgentClientID: Hashable, Sendable, Codable, ExpressibleByStringLit
     public static let qwen: AgentClientID = "qwen"
     /// Native Qwen Code harness driven through ACP.
     public static let qwenCode: AgentClientID = "qwen-code"
+    /// Google Antigravity coding-agent runtime driven through ACP (`agy acp` or catalog binary).
+    public static let antigravity: AgentClientID = "antigravity"
     public static let foundationModels: AgentClientID = "foundation-models"
 
     /// Namespaced id for an ACP agent, e.g. `acp:gemini`.
@@ -110,6 +112,11 @@ public extension AgentCapabilities {
 
     static let acpDefaults: AgentCapabilities = [
         .todos, .fileEdit, .mcpServers, .thinking,
+    ]
+
+    static let antigravityDefaults: AgentCapabilities = [
+        .todos, .planMode, .fileEdit, .usageReporting, .attachments,
+        .mcpServers, .modelSelection, .thinking,
     ]
 
     /// No `.hooks` or `.skills`: both are agent-binary mechanisms, and an

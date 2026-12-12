@@ -10,6 +10,7 @@ public struct ClaudeCodeClient: AgentClient {
     public let displayName: String
     public var provider: AgentProvider { .claudeCode }
     public let capabilities: AgentCapabilities
+    public var sessionScope: String? { accountDirectory?.standardizedFileURL.path }
 
     /// Tools pre-approved via `--allowedTools`, so internal agent mechanics
     /// (Read/Grep/Task) don't each cost an approval round trip.
@@ -23,6 +24,7 @@ public struct ClaudeCodeClient: AgentClient {
     ]
 
     let binaryPath: String?
+    let accountDirectory: URL?
     let extraArguments: [String]
     let environmentOverrides: [String: String]
     let preapprovedTools: [String]
@@ -34,6 +36,7 @@ public struct ClaudeCodeClient: AgentClient {
         id: AgentClientID = .claudeCode,
         displayName: String = "Claude Code",
         binaryPath: String? = nil,
+        accountDirectory: URL? = nil,
         extraArguments: [String] = [],
         environment: [String: String] = [:],
         preapprovedTools: [String] = .claudeDefaultTools(),
@@ -43,6 +46,7 @@ public struct ClaudeCodeClient: AgentClient {
         self.id = id
         self.displayName = displayName
         self.binaryPath = binaryPath
+        self.accountDirectory = accountDirectory
         self.extraArguments = extraArguments
         self.environmentOverrides = environment
         self.preapprovedTools = preapprovedTools
@@ -59,16 +63,21 @@ public struct ClaudeCodeClient: AgentClient {
 
     func resolveBinary() async -> String? {
         if let binaryPath { return binaryPath }
-        return await ShellEnvironment.shared.findBinary(named: "claude")
+        return await NativeAgentRuntime(.claude).executablePath()
+    }
+
+    func launchEnvironment() async throws -> [String: String] {
+        try await NativeAgentRuntime(.claude, accountDirectory: accountDirectory)
+            .environment(overrides: environmentOverrides)
     }
 
     /// What the installed CLI reports for the user's account, or ``fallbackModels``
     /// if it isn't installed or can't answer. May launch the CLI, which can take seconds.
     public func availableModels() async -> [AgentModelOption] {
         guard let binary = await resolveBinary() else { return fallbackModels }
-        let environment = await ShellEnvironment.shared.environment(overrides: environmentOverrides)
+        guard let environment = try? await launchEnvironment() else { return fallbackModels }
         let extraArguments = extraArguments
-        let key = "claude|\(binary)|\(extraArguments)|\(environmentOverrides.sorted { $0.key < $1.key })"
+        let key = "claude|\(sessionScope ?? "")|\(binary)|\(extraArguments)|\(environmentOverrides.sorted { $0.key < $1.key })"
         return await CLIModelCatalog.models(key: key, fallback: fallbackModels) {
             try await ClaudeModelList.discover(binary: binary, extraArguments: extraArguments, environment: environment)
         }
@@ -133,10 +142,10 @@ public struct ClaudeCodeClient: AgentClient {
         defer { session.cleanUp() }
 
         let arguments = buildArguments(request: request, files: session) + extraArguments
-        let environment = await ShellEnvironment.shared.environment(overrides: environmentOverrides)
 
         let process: ManagedProcess
         do {
+            let environment = try await launchEnvironment()
             process = try ManagedProcess.launch(
                 executable: binary,
                 arguments: arguments,

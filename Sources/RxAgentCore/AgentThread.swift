@@ -18,6 +18,10 @@ public final class AgentThread: Identifiable {
 
     public private(set) var messages: [AgentMessage] = []
     public private(set) var nativeSessionIDs: [AgentClientID: String] = [:]
+    /// Include these account identities alongside nativeSessionIDs when
+    /// persisting history. Unscoped native sessions belong to the default account.
+    public private(set) var sessionScopes: [AgentClientID: String] = [:]
+    @ObservationIgnored private var participants = Set<AgentClientID>()
     public private(set) var todos: [TodoItem] = []
     public private(set) var usage: UsageInfo?
     public private(set) var contextWindow: ContextWindowInfo?
@@ -48,7 +52,19 @@ public final class AgentThread: Identifiable {
 
     // MARK: - Session ids
 
+    /// Bind before sending, including when a turn fails or is stopped before
+    /// a native session ID arrives.
+    package func bind(_ client: any AgentClient) {
+        participants.insert(client.id)
+        sessionScopes[client.id] = client.sessionScope
+    }
+
+    package func accepts(_ client: any AgentClient) -> Bool {
+        !participants.contains(client.id) || sessionScopes[client.id] == client.sessionScope
+    }
+
     public func record(client: AgentClientID, nativeID: String) {
+        participants.insert(client)
         nativeSessionIDs[client] = nativeID
     }
 
@@ -74,6 +90,7 @@ public final class AgentThread: Identifiable {
     }
 
     public func apply(_ event: AgentEvent, from client: AgentClientID) {
+        participants.insert(client)
         _ = reducer.apply(event)
         if case .sessionStarted(let started) = event {
             record(client: client, nativeID: started.nativeSessionID)
@@ -90,6 +107,8 @@ public final class AgentThread: Identifiable {
         // Native session ids go too: a client that resumed its own session
         // after a clear would bring back exactly what the user just deleted.
         nativeSessionIDs.removeAll()
+        sessionScopes.removeAll()
+        participants.removeAll()
         lastClientID = nil
         summary = ""
         compactedMessageIDs.removeAll()
@@ -100,11 +119,14 @@ public final class AgentThread: Identifiable {
     public func load(
         messages: [AgentMessage],
         nativeSessionIDs: [AgentClientID: String] = [:],
+        sessionScopes: [AgentClientID: String] = [:],
         summary: String = "",
         compactedMessageIDs: Set<UUID> = []
     ) {
         reducer = TranscriptReducer(messages: messages)
         self.nativeSessionIDs = nativeSessionIDs
+        self.sessionScopes = sessionScopes
+        participants = Set(nativeSessionIDs.keys).union(sessionScopes.keys)
         // Persisted transcripts do not identify the last client. Do not retain
         // provenance from an earlier transcript loaded into this instance.
         self.lastClientID = nil

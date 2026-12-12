@@ -161,6 +161,7 @@ The default registry includes:
 | Claude Code | `ClaudeCodeFactory` | local CLI | macOS |
 | Codex | `CodexFactory` | local app-server CLI | macOS |
 | Qwen Code | `QwenCodeFactory` | `qwen --acp` | macOS |
+| Google Antigravity | `AntigravityFactory` | `agy acp` | macOS |
 
 The registry does not change existing RxCode integration. An existing host can continue
 using `SDKBackendFactory` and direct clients while migrating one provider at a time.
@@ -659,6 +660,91 @@ let result = try await agent.generate(input)            // generation mode
 Live tests against a real server:
 `RXAGENT_HARNESS_LIVE_URL=http://127.0.0.1:8080/v1 swift test --filter LiveHarness`.
 
+## Managing clients on macOS
+
+Open **Manage Clients** in the example toolbar to install, update, sign in,
+sign out, or remove a client. **Installed** shows discovered CLIs and saved ACP
+clients. **Catalog** offers the other supported releases for the current Mac.
+The **Add Custom Client** sheet accepts an executable and one argument per line.
+
+To use the same native sheet in your own host, keep an `AgentClientManager`
+alongside your agent. The SDK umbrella exports the views and runtime APIs.
+
+```swift
+import SwiftUI
+import RxAgentSDK
+
+struct ClientSettingsButton: View {
+    @State private var manager = AgentClientManager()
+    @State private var presented = false
+
+    var body: some View {
+        Button("Manage Clients") { presented = true }
+            .sheet(isPresented: $presented) {
+                AgentClientSettingsView(manager: manager)
+            }
+    }
+}
+```
+
+Call `await manager.refresh(checkUpdates: false)` at launch for local discovery.
+Use `try manager.configuredClients()` for the native and ACP clients with the
+selected accounts. Hosts that supply their own native clients can still use
+`try manager.configuredACPClients()`. When `manager.revision` changes, rebuild
+the list on dismissal and pass it to `agent.replaceClients(_:)`. A busy agent
+returns `false`, so retry after queued work finishes. The
+[example model](example/example/AgentTestbedModel.swift) demonstrates this.
+
+### Switching accounts
+
+Click the [account dropdown](docs/client-settings/account-dropdown.png) on an
+installed client. **Add Account** opens a separate sign-in sheet. Give the
+account a local name such as Work. The selection is saved per client. **Default**
+keeps the original CLI configuration. [Manage Accounts](docs/client-settings/accounts.png)
+lets you switch or sign out of one account at a time.
+
+```swift
+let accounts = manager.accounts(for: .codex)
+if let work = accounts.first(where: { $0.name == "Work" }) {
+    try manager.selectAccount(work.id, for: .codex)
+    agent.replaceClients(try manager.configuredClients())
+}
+```
+
+Pass `nil` to select the default account. Changing the account of a client
+that participated in the current thread starts a fresh conversation. Persist
+`AgentThread.sessionScopes` alongside `nativeSessionIDs` when storing history,
+and supply both to `load` when restoring it.
+
+Named profiles use separate `CODEX_HOME` or `CLAUDE_CONFIG_DIR` directories.
+ACP profiles have distinct home and XDG directories and separate Keychain
+items for credentials entered in the form. Third-party tools that always use
+a shared system login may still share that login. The official Antigravity
+CLI uses a [shared Google login](https://antigravity.google/docs/install/) on
+macOS and retains its single-account controls.
+
+### Client APIs
+
+- `NativeAgentRuntime` discovers Claude Code and Codex and manages their accounts.
+  `AgentRuntimeInstaller` installs a selected release into the existing RxCode
+  managed directory. Older releases may require npm. Removing a managed copy
+  leaves separately installed versions on disk.
+- `AntigravityRuntime` manages the official Google CLI. It verifies downloads
+  with SHA-512 and supports browser and manual-link login. External installations
+  use the CLI’s own updater.
+- `ACPClientRegistry` downloads compatible binaries or prepares pinned npx/uvx
+  commands. Custom commands have no registry update. `ACPClientStore` keeps
+  profiles under the host’s Application Support folder. Sign-in form secrets go
+  to Keychain. Keep secrets out of command arguments and profile metadata.
+- `ACPClient` discovers authentication methods on demand. The sheet supports
+  protocol, environment-variable and interactive terminal flows. Sign-out depends
+  on the client’s capabilities or the presence of saved credentials. An ACP
+  sign-in indicator records the last completed sign-in in this host.
+
+These controls require a macOS host that can run child processes. The embedded
+terminal uses SwiftTerm. [Screenshots and capture instructions](docs/client-settings/README.md)
+show the settings with isolated sample profiles.
+
 ## Package layout
 
 ```
@@ -667,7 +753,8 @@ RxAgentContext    Agent, AgentContext, Skill, the FoundationModels tool bridge
 RxAgentLLM        OpenAIChatClient, FoundationModelsClient, MCPHTTPClient, AgentToolSurface
 RxAgentProcess    posix_spawn, NDJSON reader, JSONRPCConnection   (macOS)
 RxAgentBridge     LocalToolServer, ApprovalServer, MCP config      (macOS)
-RxAgentClients    ClaudeCodeClient, CodexClient, ACPClient          (macOS)
+RxAgentClients    CLI clients, runtime installers, ACP registry and accounts (macOS)
+AgentManagementUI Agent avatars, actions and macOS client settings
 RxAgentHarness    HarnessAgent: in-process coding agent, opencode-style tools, permissions,
                   compaction, session storage; HarnessAgentClient adapts it to AgentClient
 RxAgentSessions   CLISessionStore

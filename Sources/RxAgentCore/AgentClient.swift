@@ -220,6 +220,9 @@ public struct AgentSendRequest: Sendable {
 /// benefit.
 public protocol AgentClient: Sendable {
     var id: AgentClientID { get }
+    /// Stable, non-secret identity of the account that owns this client's
+    /// sessions. The original CLI account uses nil.
+    var sessionScope: String? { get }
     var displayName: String { get }
     var provider: AgentProvider { get }
     var capabilities: AgentCapabilities { get }
@@ -259,6 +262,7 @@ public protocol AgentClient: Sendable {
 }
 
 public extension AgentClient {
+    var sessionScope: String? { nil }
     func isAvailable() async -> Bool { true }
     func availableModels() async -> [AgentModelOption] { [] }
     func availableReasoningLevels() async -> [AgentReasoningOption] { [] }

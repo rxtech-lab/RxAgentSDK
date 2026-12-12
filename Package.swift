@@ -11,11 +11,19 @@ let package = Package(
         .library(name: "RxAgentSDK", targets: ["RxAgentSDK"]),
     ],
     dependencies: [
+        .package(url: "https://github.com/migueldeicaza/SwiftTerm.git", from: "1.13.0"),
         .package(url: "https://github.com/nalexn/ViewInspector", from: "0.10.0"),
     ],
     targets: [
         .target(name: "RxAgentManagement"),
-        .target(name: "AgentManagementUI", dependencies: ["RxAgentManagement"]),
+        .target(
+            name: "AgentManagementUI",
+            dependencies: [
+                "RxAgentManagement", "RxAgentClients", "RxAgentCore", "RxAgentProcess",
+                .product(name: "SwiftTerm", package: "SwiftTerm", condition: .when(platforms: [.macOS])),
+            ]
+        ),
+        .testTarget(name: "AgentManagementUITests", dependencies: ["AgentManagementUI", "RxAgentClients"]),
         .testTarget(name: "RxAgentManagementTests", dependencies: ["RxAgentManagement"]),
         // MARK: - Pure models & streaming reducers (all platforms)
 

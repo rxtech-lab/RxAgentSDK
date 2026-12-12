@@ -12,7 +12,7 @@ import RxAgentProcess
 /// conversation. (`session/load` exists but replays the whole history as
 /// updates, which would duplicate every message in the transcript.)
 public struct ACPClient: AgentClient {
-    public enum Launch: Sendable, Hashable {
+    public enum Launch: Sendable, Hashable, Codable {
         case binary(path: String, args: [String])
         case npx(package: String, args: [String])
         case uvx(package: String, args: [String])
@@ -21,6 +21,7 @@ public struct ACPClient: AgentClient {
 
     public let id: AgentClientID
     public let displayName: String
+    public internal(set) var sessionScope: String? = nil
     public var provider: AgentProvider { .acp }
     public let capabilities: AgentCapabilities
 
@@ -34,7 +35,12 @@ public struct ACPClient: AgentClient {
     let effortEnvVar: String?
     let reasoningLevels: [AgentReasoningOption]
 
-    private let runtime: ACPRuntime
+    public let readTextFileCapability: Bool
+    public let writeTextFileCapability: Bool
+    /// An advertised agent-driven login to replay when a fresh ACP session requests it.
+    public var authenticationMethodID: String? = nil
+
+    let runtime: ACPRuntime
 
     // MARK: - Init
 
@@ -47,7 +53,9 @@ public struct ACPClient: AgentClient {
         modelEnvVar: String? = nil,
         effortEnvVar: String? = nil,
         reasoningLevels: [AgentReasoningOption] = [],
-        capabilities: AgentCapabilities = .acpDefaults
+        capabilities: AgentCapabilities = .acpDefaults,
+        readTextFileCapability: Bool = true,
+        writeTextFileCapability: Bool = true
     ) {
         let name = displayName ?? binaryFile.deletingPathExtension().lastPathComponent
         self.id = id ?? .acp(binaryFile.lastPathComponent)
@@ -58,6 +66,8 @@ public struct ACPClient: AgentClient {
         self.effortEnvVar = effortEnvVar
         self.reasoningLevels = reasoningLevels
         self.capabilities = capabilities
+        self.readTextFileCapability = readTextFileCapability
+        self.writeTextFileCapability = writeTextFileCapability
         self.runtime = ACPRuntime()
     }
 
@@ -70,7 +80,9 @@ public struct ACPClient: AgentClient {
         modelEnvVar: String? = nil,
         effortEnvVar: String? = nil,
         reasoningLevels: [AgentReasoningOption] = [],
-        capabilities: AgentCapabilities = .acpDefaults
+        capabilities: AgentCapabilities = .acpDefaults,
+        readTextFileCapability: Bool = true,
+        writeTextFileCapability: Bool = true
     ) {
         self.id = id ?? .acp(package)
         self.displayName = displayName
@@ -80,6 +92,8 @@ public struct ACPClient: AgentClient {
         self.effortEnvVar = effortEnvVar
         self.reasoningLevels = reasoningLevels
         self.capabilities = capabilities
+        self.readTextFileCapability = readTextFileCapability
+        self.writeTextFileCapability = writeTextFileCapability
         self.runtime = ACPRuntime()
     }
 
@@ -92,7 +106,9 @@ public struct ACPClient: AgentClient {
         modelEnvVar: String? = nil,
         effortEnvVar: String? = nil,
         reasoningLevels: [AgentReasoningOption] = [],
-        capabilities: AgentCapabilities = .acpDefaults
+        capabilities: AgentCapabilities = .acpDefaults,
+        readTextFileCapability: Bool = true,
+        writeTextFileCapability: Bool = true
     ) {
         self.id = id ?? .acp(package)
         self.displayName = displayName
@@ -102,6 +118,8 @@ public struct ACPClient: AgentClient {
         self.effortEnvVar = effortEnvVar
         self.reasoningLevels = reasoningLevels
         self.capabilities = capabilities
+        self.readTextFileCapability = readTextFileCapability
+        self.writeTextFileCapability = writeTextFileCapability
         self.runtime = ACPRuntime()
     }
 
@@ -114,7 +132,9 @@ public struct ACPClient: AgentClient {
         modelEnvVar: String? = nil,
         effortEnvVar: String? = nil,
         reasoningLevels: [AgentReasoningOption] = [],
-        capabilities: AgentCapabilities = .acpDefaults
+        capabilities: AgentCapabilities = .acpDefaults,
+        readTextFileCapability: Bool = true,
+        writeTextFileCapability: Bool = true
     ) {
         self.id = id
         self.displayName = displayName
@@ -124,6 +144,8 @@ public struct ACPClient: AgentClient {
         self.effortEnvVar = effortEnvVar
         self.reasoningLevels = reasoningLevels
         self.capabilities = capabilities
+        self.readTextFileCapability = readTextFileCapability
+        self.writeTextFileCapability = writeTextFileCapability
         self.runtime = ACPRuntime()
     }
 
@@ -169,6 +191,28 @@ public struct ACPClient: AgentClient {
             }
             return await ShellEnvironment.shared.findBinary(named: command) != nil
         }
+    }
+
+    /// Authentication, terminal commands and chat use the same account home.
+    /// Named accounts inherit the host's executable search path and locale
+    /// without inheriting its provider tokens or configuration directories.
+    func launchEnvironment(extra: [String: String] = [:]) async -> [String: String] {
+        var environment = await ShellEnvironment.shared.environment()
+        if sessionScope != nil {
+            let keep: Set<String> = [
+                "PATH", "LANG", "SHELL", "USER", "LOGNAME", "TMPDIR", "TERM", "TZ",
+                "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "SSL_CERT_FILE", "SSL_CERT_DIR"
+            ]
+            environment = environment.filter { keep.contains($0.key) || $0.key.hasPrefix("LC_") }
+        }
+        environment.merge(environmentOverrides) { _, configured in configured }
+        environment.merge(extra) { _, supplied in supplied }
+        if sessionScope != nil {
+            for key in ["HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"] {
+                environment[key] = environmentOverrides[key]
+            }
+        }
+        return environment
     }
 
     func resolvedLaunch() -> (executable: String, arguments: [String]) {
