@@ -1,3 +1,5 @@
+@_exported import RxAgentManagement
+@_exported import AgentManagementUI
 @_exported import RxAgentCore
 @_exported import RxAgentContext
 @_exported import RxAgentLLM

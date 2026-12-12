@@ -29,11 +29,9 @@ struct ReasoningEffortTests {
         #expect(!codex.contains("xhigh"))
     }
 
-    /// The picker keys off an empty list to draw nothing, so a client with no
-    /// reasoning dial must report exactly that rather than a plausible guess.
-    @Test("An ACP agent advertises nothing until its host says otherwise")
+    @Test("An unavailable ACP agent uses any explicitly configured fallback levels")
     func acpDefaultsToNoLevels() async {
-        let plain = ACPClient(command: "gemini", displayName: "Gemini", id: .acp("gemini"))
+        let plain = ACPClient(command: "/nonexistent-acp-agent", displayName: "Fixture", id: .acp("fixture"))
         #expect(await plain.availableReasoningLevels().isEmpty)
 
         let configured = ACPClient(
@@ -51,6 +49,65 @@ struct ReasoningEffortTests {
         let client = ClaudeCodeClient(reasoningLevels: .levels("low", "medium", "high"))
         #expect(await client.availableReasoningLevels().map(\.displayName)
             == ["Low", "Medium", "High"])
+    }
+
+
+    @Test("ACP discovers model-specific levels and changes them on pooled turns")
+    func nativeACPThinkingLevels() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let script = root.appendingPathComponent("agent.py")
+        let log = root.appendingPathComponent("prompts.txt")
+        try """
+        import json, sys
+        model, effort = 'default', 'quick'
+        def config():
+            options = [{'value': 'quick', 'name': 'Quick'}]
+            if model == 'expert':
+                options.append({'value': 'deep', 'name': 'Deep', 'description': 'Thorough reasoning'})
+            return [
+                {'id': 'model', 'category': 'model', 'type': 'select', 'currentValue': model,
+                 'options': [{'value': m, 'name': m} for m in ['default', 'expert']]},
+                {'id': 'depth', 'category': 'thought_level', 'type': 'select', 'currentValue': effort,
+                 'options': [{'group': 'levels', 'name': 'Levels', 'options': options}]},
+            ]
+        for line in sys.stdin:
+            req = json.loads(line)
+            if 'id' not in req: continue
+            method, params = req['method'], req.get('params', {})
+            result = {}
+            if method == 'session/new':
+                result = {'sessionId': 'native', 'configOptions': config()}
+            elif method == 'session/set_config_option':
+                if params['configId'] == 'model':
+                    model, effort = params['value'], 'quick'
+                elif params['configId'] == 'depth':
+                    effort = params['value']
+                result = {'configOptions': config()}
+            elif method == 'session/prompt':
+                with open(sys.argv[1], 'a') as output:
+                    output.write(model + ':' + effort + '\\n')
+                result = {'stopReason': 'end_turn'}
+            print(json.dumps({'jsonrpc': '2.0', 'id': req['id'], 'result': result}), flush=True)
+        """.write(to: script, atomically: true, encoding: .utf8)
+        let client = ACPClient(command: "/usr/bin/python3", args: [script.path, log.path],
+                               displayName: "Fixture", id: .acp("thinking"))
+        let levels = await client.availableReasoningLevels(model: "expert", workingDirectory: root)
+        #expect(levels.map(\.id) == ["quick", "deep"])
+        #expect(levels.last?.levelDescription == "Thorough reasoning")
+        #expect(await client.availableReasoningLevels(model: nil, workingDirectory: root).map(\.id) == ["quick"])
+        let thread = AgentThreadID()
+        for effort in ["deep", nil, "deep", "missing"] as [String?] {
+            let request = AgentSendRequest(threadID: thread, prompt: "hello", workingDirectory: root,
+                                           model: "expert", effort: effort, permissions: AllowAllPermissions())
+            for await event in client.send(request) {
+                if case .failed(let error) = event { Issue.record("\(error)") }
+            }
+        }
+        await client.endSession(thread: thread)
+        let prompts = try String(contentsOf: log, encoding: .utf8).split(separator: "\n")
+        #expect(prompts == ["expert:deep", "expert:quick", "expert:deep", "expert:quick"])
     }
 
     // MARK: Claude

@@ -29,6 +29,8 @@ actor ACPRuntime {
         var modelSelection: ACPModelSelection?
         let defaultModel: String?
         var activeModel: String?
+        var reasoning: ACPReasoningSelection?
+        var reasoningDefaults: [String: String] = [:]
     }
 
     private var entries: [AgentThreadID: Entry] = [:]
@@ -45,7 +47,11 @@ actor ACPRuntime {
 
         // Reuse the pooled process when it's still alive.
         if var existing = entries[request.threadID], await existing.process.isRunning {
+            if let update = await existing.decoder.takeConfigUpdate() {
+                existing.reasoning = ACPReasoningSelection.parse(update)
+            }
             try await applyModel(request.model, to: &existing)
+            await applyReasoning(request.effort, to: &existing)
             entries[request.threadID] = existing
             return ACPSession(
                 process: existing.process,
@@ -142,9 +148,12 @@ actor ACPRuntime {
                 supportsHTTPMCP: supportsHTTP,
                 modelSelection: selection,
                 defaultModel: selection?.currentModel,
-                activeModel: selection?.currentModel ?? (client.modelEnvVar == nil ? nil : request.model)
+                activeModel: selection?.currentModel ?? (client.modelEnvVar == nil ? nil : request.model),
+                reasoning: ACPReasoningSelection.parse(newResult)
             )
             try await applyModel(request.model, to: &entry)
+            await applyReasoning(request.effort, to: &entry)
+            try Task.checkCancellation()
             entries[request.threadID] = entry
 
             return ACPSession(
@@ -189,6 +198,55 @@ actor ACPRuntime {
             entry.modelSelection = updated
         }
         entry.activeModel = target
+        let update = await entry.decoder.takeConfigUpdate()
+        if result["configOptions"]?.arrayValue != nil {
+            entry.reasoning = ACPReasoningSelection.parse(result)
+        } else if let update {
+            entry.reasoning = ACPReasoningSelection.parse(update)
+        }
+    }
+
+    func probeReasoning(for request: AgentSendRequest, client: ACPClient) async -> [AgentReasoningOption] {
+        let (_, continuation) = AsyncStream<AgentEvent>.makeStream()
+        defer {
+            continuation.finish()
+            turnThreads.removeValue(forKey: request.turnID)
+        }
+        do {
+            _ = try await session(for: request, client: client, continuation: continuation)
+            let options = entries[request.threadID]?.reasoning?.options ?? []
+            await end(threadID: request.threadID)
+            return options
+        } catch {
+            return []
+        }
+    }
+
+    private func applyReasoning(_ requested: String?, to entry: inout Entry) async {
+        guard let selector = entry.reasoning else { return }
+        let key = "\(entry.activeModel ?? "")::\(selector.id)"
+        let explicit = selector.options.first { $0.id == requested }?.id
+        guard let target = explicit ?? entry.reasoningDefaults[key],
+              selector.options.contains(where: { $0.id == target })
+        else { return }
+
+        if selector.currentValue != target {
+            guard let result = try? await entry.connection.request("session/set_config_option", params: .object([
+                "sessionId": .string(entry.agentSessionID),
+                "configId": .string(selector.id),
+                "value": .string(target),
+            ])) else { return }
+            if result["configOptions"]?.arrayValue != nil {
+                entry.reasoning = ACPReasoningSelection.parse(result)
+                guard entry.reasoning?.currentValue == target else { return }
+            } else {
+                entry.reasoning?.currentValue = target
+            }
+            if explicit != nil, entry.reasoningDefaults[key] == nil {
+                entry.reasoningDefaults[key] = selector.currentValue
+            }
+        }
+        if explicit == nil { entry.reasoningDefaults.removeValue(forKey: key) }
     }
 
     // MARK: - Lifecycle
@@ -223,6 +281,36 @@ actor ACPRuntime {
 
     static func modelOptions(from result: JSONValue) -> [AgentModelOption]? {
         ACPModelSelection.parse(result)?.options
+    }
+}
+
+/// The session's advertised thinking-level selector and its current value.
+struct ACPReasoningSelection: Sendable {
+    let id: String
+    var currentValue: String?
+    let options: [AgentReasoningOption]
+
+    static func parse(_ result: JSONValue) -> Self? {
+        for config in result["configOptions"]?.arrayValue ?? [] {
+            guard config["category"]?.stringValue == "thought_level",
+                  config["type"]?.stringValue == "select",
+                  let id = config["id"]?.stringValue, !id.isEmpty else { continue }
+            var seen = Set<String>()
+            let options = (config["options"]?.arrayValue ?? []).flatMap { entry in
+                (entry["options"]?.arrayValue ?? [entry]).compactMap { option -> AgentReasoningOption? in
+                    guard let value = option["value"]?.stringValue, !value.isEmpty,
+                          seen.insert(value).inserted else { return nil }
+                    return AgentReasoningOption(
+                        id: value, displayName: option["name"]?.stringValue ?? value,
+                        levelDescription: option["description"]?.stringValue
+                    )
+                }
+            }
+            if !options.isEmpty {
+                return Self(id: id, currentValue: config["currentValue"]?.stringValue, options: options)
+            }
+        }
+        return nil
     }
 }
 

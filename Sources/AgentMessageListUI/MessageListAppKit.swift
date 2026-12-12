@@ -136,6 +136,20 @@ final class MessageListScrollView<Message: MessageListItem, RowContent: View>: N
             return
         }
 
+        // A row replaced in place under a new ID usually renders the same
+        // content. Start it from the old row's height rather than the estimate,
+        // so the rows below don't jump for a frame until it is measured.
+        var removedIDs: [Int: Message.ID] = [:]
+        for case .remove(let offset, let id, _) in difference.removals {
+            removedIDs[offset] = id
+        }
+        for case .insert(let offset, let id, _) in difference.insertions
+        where measuredHeights[id] == nil {
+            if let removed = removedIDs[offset], let height = measuredHeights[removed] {
+                measuredHeights[id] = height
+            }
+        }
+
         ids = newIDs
         tableView.beginUpdates()
         for change in difference.removals.reversed() {
