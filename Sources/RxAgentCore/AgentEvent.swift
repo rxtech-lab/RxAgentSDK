@@ -210,6 +210,8 @@ public enum AgentError: Error, Sendable, Equatable, CustomStringConvertible {
     case timedOut(seconds: Int)
     /// This client cannot run on the current platform (process spawning is macOS-only).
     case unsupportedPlatform(clientID: AgentClientID)
+    case acpSessionRestoreFailed(sessionID: String, message: String)
+    case acpManualModeSwitchFailed(previousModeID: String?, message: String)
     case agentReported(String)
 
     public var description: String {
@@ -229,7 +231,8 @@ public enum AgentError: Error, Sendable, Equatable, CustomStringConvertible {
             "Timed out after \(seconds)s with no output."
         case .unsupportedPlatform(let clientID):
             "Client `\(clientID)` requires macOS."
-        case .agentReported(let message):
+        case .acpSessionRestoreFailed(_, let message), .acpManualModeSwitchFailed(_, let message),
+             .agentReported(let message):
             message
         }
     }
