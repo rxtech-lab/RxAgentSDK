@@ -20,11 +20,21 @@ struct ACPSession: Sendable {
 /// no history — so the process must outlive a single turn. Everything else in
 /// this SDK spawns per turn; this is the deliberate exception.
 actor ACPRuntime {
+    private struct ContextKey: Equatable {
+        let clientID: AgentClientID
+        let sessionScope: String?
+        let workingDirectory: String
+        let launch: ACPClient.Launch
+        let authMethodID: String?
+        let environment: [String: String]
+    }
+
     private struct Entry {
         let process: ManagedProcess
         let connection: JSONRPCConnection
         let decoder: ACPUpdateDecoder
         let agentSessionID: String
+        let context: ContextKey
         var supportsHTTPMCP: Bool
         var modelSelection: ACPModelSelection?
         let defaultModel: String?
@@ -35,6 +45,9 @@ actor ACPRuntime {
 
     private var entries: [AgentThreadID: Entry] = [:]
     private var turnThreads: [UUID: AgentThreadID] = [:]
+    /// Turns cancelled before their session finished starting. Prevents delayed
+    /// `session/prompt` submission after startup cancellation.
+    private var cancelledTurns: Set<UUID> = []
 
     // MARK: - Session acquisition
 
@@ -43,25 +56,44 @@ actor ACPRuntime {
         client: ACPClient,
         continuation: AsyncStream<AgentEvent>.Continuation
     ) async throws -> ACPSession {
-        turnThreads[request.turnID] = request.threadID
-
-        // Reuse the pooled process when it's still alive.
-        if var existing = entries[request.threadID], await existing.process.isRunning {
-            if let update = await existing.decoder.takeConfigUpdate() {
-                existing.reasoning = ACPReasoningSelection.parse(update)
-            }
-            try await applyModel(request.model, to: &existing)
-            await applyReasoning(request.effort, to: &existing)
-            entries[request.threadID] = existing
-            return ACPSession(
-                process: existing.process,
-                connection: existing.connection,
-                decoder: existing.decoder,
-                agentSessionID: existing.agentSessionID,
-                isNew: false
-            )
+        if cancelledTurns.remove(request.turnID) != nil || Task.isCancelled {
+            throw CancellationError()
         }
-        entries.removeValue(forKey: request.threadID)
+        turnThreads[request.turnID] = request.threadID
+        let context = ContextKey(
+            clientID: client.id,
+            sessionScope: client.sessionScope,
+            workingDirectory: request.workingDirectory.standardizedFileURL.path,
+            launch: client.launch,
+            authMethodID: client.authenticationMethodID,
+            environment: client.environmentOverrides
+        )
+
+        // Reuse the pooled process only when it's still alive AND belongs to
+        // the same account scope, client configuration, and working directory.
+        if var existing = entries[request.threadID] {
+            let matchesContext = existing.context == context
+            let matchesResume = request.resumeSessionID == nil || existing.agentSessionID == request.resumeSessionID
+            if matchesContext, matchesResume, await existing.process.isRunning {
+                if let update = await existing.decoder.takeConfigUpdate() {
+                    existing.reasoning = ACPReasoningSelection.parse(update)
+                }
+                try await applyModel(request.model, to: &existing)
+                await applyReasoning(request.effort, to: &existing)
+                if cancelledTurns.remove(request.turnID) != nil || Task.isCancelled {
+                    throw CancellationError()
+                }
+                entries[request.threadID] = existing
+                return ACPSession(
+                    process: existing.process,
+                    connection: existing.connection,
+                    decoder: existing.decoder,
+                    agentSessionID: existing.agentSessionID,
+                    isNew: false
+                )
+            }
+            await end(threadID: request.threadID)
+        }
 
         let (executable, baseArguments) = client.resolvedLaunch()
         var overrides = [String: String]()
@@ -115,39 +147,66 @@ actor ACPRuntime {
 
         let supportsHTTP = Self.supports(transport: "http", in: initResult)
         let supportsSSE = Self.supports(transport: "sse", in: initResult)
+        let supportsLoadSession = initResult["agentCapabilities"]?["loadSession"]?.boolValue == true
 
         do {
-            // 2. session/new
+            // 2. session/load (when resuming on a capable agent) or session/new
             let mcpServers = MCPConfigRenderer.acpServers(
                 servers: request.mcpServers,
                 toolServer: request.toolServer,
                 supportsHTTP: supportsHTTP,
                 supportsSSE: supportsSSE
             )
-            let params = JSONValue.object([
-                "cwd": .string(request.workingDirectory.path),
-                "mcpServers": .array(mcpServers),
-            ])
+            var loadedExisting = false
             let newResult: JSONValue
-            do {
-                newResult = try await connection.request("session/new", params: params)
-            } catch let error as JSONRPCConnection.JSONRPCError where error.code == -32000 {
-                // Some agents require authentication on each new process.
-                // Retry once, only for an explicitly chosen, still-advertised
-                // agent flow. Terminal and environment methods stay interactive.
-                guard let method = client.authenticationMethodID,
-                      ACPAuthMethod.parse(initializeResult: initResult).contains(where: {
-                          $0.id == method && $0.kind == .agent
-                      })
-                else { throw AgentError.agentReported("Sign in to \(client.displayName) before starting a chat.") }
-                try await connection.request("authenticate", params: .object(["methodId": .string(method)]))
-                newResult = try await connection.request("session/new", params: params)
-            }
+            let agentSessionID: String
 
-            guard let agentSessionID = newResult["sessionId"]?.stringValue else {
-                await connection.close()
-                await process.terminate()
-                throw AgentError.protocolViolation("session/new returned no sessionId")
+            if let resumeID = request.resumeSessionID, !resumeID.isEmpty, supportsLoadSession {
+                let loadParams = JSONValue.object([
+                    "sessionId": .string(resumeID),
+                    "cwd": .string(request.workingDirectory.path),
+                    "mcpServers": .array(mcpServers),
+                ])
+                do {
+                    newResult = try await connection.request("session/load", params: loadParams)
+                    agentSessionID = newResult["sessionId"]?.stringValue ?? resumeID
+                    loadedExisting = true
+                } catch let error as JSONRPCConnection.JSONRPCError where error.code == -32000 {
+                    guard let method = client.authenticationMethodID,
+                          ACPAuthMethod.parse(initializeResult: initResult).contains(where: {
+                              $0.id == method && $0.kind == .agent
+                          })
+                    else { throw AgentError.agentReported("Sign in to \(client.displayName) before starting a chat.") }
+                    try await connection.request("authenticate", params: .object(["methodId": .string(method)]))
+                    newResult = try await connection.request("session/load", params: loadParams)
+                    agentSessionID = newResult["sessionId"]?.stringValue ?? resumeID
+                    loadedExisting = true
+                }
+            } else {
+                let params = JSONValue.object([
+                    "cwd": .string(request.workingDirectory.path),
+                    "mcpServers": .array(mcpServers),
+                ])
+                do {
+                    newResult = try await connection.request("session/new", params: params)
+                } catch let error as JSONRPCConnection.JSONRPCError where error.code == -32000 {
+                    // Some agents require authentication on each new process.
+                    // Retry once, only for an explicitly chosen, still-advertised
+                    // agent flow. Terminal and environment methods stay interactive.
+                    guard let method = client.authenticationMethodID,
+                          ACPAuthMethod.parse(initializeResult: initResult).contains(where: {
+                              $0.id == method && $0.kind == .agent
+                          })
+                    else { throw AgentError.agentReported("Sign in to \(client.displayName) before starting a chat.") }
+                    try await connection.request("authenticate", params: .object(["methodId": .string(method)]))
+                    newResult = try await connection.request("session/new", params: params)
+                }
+                guard let id = newResult["sessionId"]?.stringValue else {
+                    await connection.close()
+                    await process.terminate()
+                    throw AgentError.protocolViolation("session/new returned no sessionId")
+                }
+                agentSessionID = id
             }
 
             if let models = Self.modelOptions(from: newResult), !models.isEmpty {
@@ -160,6 +219,7 @@ actor ACPRuntime {
                 connection: connection,
                 decoder: decoder,
                 agentSessionID: agentSessionID,
+                context: context,
                 supportsHTTPMCP: supportsHTTP,
                 modelSelection: selection,
                 defaultModel: selection?.currentModel,
@@ -168,7 +228,9 @@ actor ACPRuntime {
             )
             try await applyModel(request.model, to: &entry)
             await applyReasoning(request.effort, to: &entry)
-            try Task.checkCancellation()
+            if cancelledTurns.remove(request.turnID) != nil || Task.isCancelled {
+                throw CancellationError()
+            }
             entries[request.threadID] = entry
 
             return ACPSession(
@@ -176,7 +238,7 @@ actor ACPRuntime {
                 connection: connection,
                 decoder: decoder,
                 agentSessionID: agentSessionID,
-                isNew: true
+                isNew: !loadedExisting
             )
         } catch {
             await connection.close()
@@ -269,7 +331,10 @@ actor ACPRuntime {
     func cancel(turnID: UUID) async {
         guard let threadID = turnThreads.removeValue(forKey: turnID),
               let entry = entries[threadID]
-        else { return }
+        else {
+            cancelledTurns.insert(turnID)
+            return
+        }
         // Cancel the turn but keep the process — the conversation lives in it.
         try? await entry.connection.notify("session/cancel", params: .object([
             "sessionId": .string(entry.agentSessionID),

@@ -14,6 +14,7 @@ public struct AgentClientSettingsView: View {
     @State private var action: Action?
     @State private var dropdownID: String?
     private let refreshOnAppear: Bool
+    private let embedded: Bool
 
     private enum Action: Identifiable {
         case install(ClientRow, Bool), account(ClientRow, Bool), edit(ACPClientProfile?), remove(ClientRow)
@@ -31,10 +32,11 @@ public struct AgentClientSettingsView: View {
         }
     }
 
-    public init(manager: AgentClientManager = .init(), showCatalog: Bool = false, refreshOnAppear: Bool = true) {
+    public init(manager: AgentClientManager = .init(), showCatalog: Bool = false, refreshOnAppear: Bool = true, embedded: Bool = false) {
         _manager = State(initialValue: manager)
         _catalog = State(initialValue: showCatalog)
         self.refreshOnAppear = refreshOnAppear
+        self.embedded = embedded
     }
 
     init(manager: AgentClientManager, openAccountsFor row: ClientRow) {
@@ -61,9 +63,11 @@ public struct AgentClientSettingsView: View {
                     }
                     .labelStyle(.iconOnly).help("Refresh clients and check for updates")
                 }
-                Button("Done") {
-                    if dropdownID != nil { dropdownID = nil } else { dismiss() }
-                }.keyboardShortcut(.cancelAction)
+                if !embedded {
+                    Button("Done") {
+                        if dropdownID != nil { dropdownID = nil } else { dismiss() }
+                    }.keyboardShortcut(.cancelAction)
+                }
             }
             .padding(.horizontal, 24).padding(.vertical, 18)
             Divider()
@@ -90,9 +94,9 @@ public struct AgentClientSettingsView: View {
             }
             .padding(.horizontal, 24).padding(.top, 18)
         }
-        .frame(minWidth: 660, idealWidth: 740, maxWidth: .infinity,
-               minHeight: 510, idealHeight: 604, maxHeight: .infinity, alignment: .topLeading)
-        .background(Color(nsColor: .windowBackgroundColor))
+        .frame(minWidth: embedded ? 0 : 660, idealWidth: embedded ? nil : 740, maxWidth: .infinity,
+               minHeight: embedded ? 0 : 510, idealHeight: embedded ? nil : 604, maxHeight: .infinity, alignment: .topLeading)
+        .background(embedded ? Color.clear : Color(nsColor: .windowBackgroundColor))
         .overlayPreferenceValue(AccountAnchor.self) { anchor in
             if let anchor, let dropdownID,
                let row = (manager.runtimes + manager.installed).first(where: { $0.id == dropdownID }) {

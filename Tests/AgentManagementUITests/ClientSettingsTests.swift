@@ -119,6 +119,20 @@ struct ClientSettingsTests {
         #expect(transfer.details.contains("/s"))
     }
 
+    @Test func readinessAndStrictClientLookupNeverFallbackToAnotherACPClient() throws {
+        let manager = model()
+        #expect(manager.readiness(for: .claudeCode).state == .ready)
+        #expect(manager.readiness(for: .codex).updateVersion == "0.100.0")
+        #expect(manager.readiness(for: .antigravity).state == .authRequired)
+        #expect(manager.readiness(for: .acp("opencode")).state == .ready)
+        #expect(manager.readiness(for: .acp("missing-client")).state == .notInstalled)
+        #expect(try manager.client(for: .acp("opencode"))?.displayName == "OpenCode")
+        #expect(try manager.client(for: .acp("missing-client")) == nil)
+        let disabledID = manager.installed[1].clientID
+        #expect(manager.readiness(for: disabledID).state == .disabled)
+        #expect(try manager.client(for: disabledID) == nil)
+    }
+
     /// Opt into AppKit captures with RXAGENT_SCREENSHOT_DIR. Every screen runs
     /// against an isolated in-memory catalog without invoking installed CLIs.
     @Test(.enabled(if: ProcessInfo.processInfo.environment["RXAGENT_SCREENSHOT_DIR"] != nil))

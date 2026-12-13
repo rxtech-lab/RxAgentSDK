@@ -58,9 +58,16 @@ actor ACPUpdateDecoder {
               let kind = update["sessionUpdate"]?.stringValue
         else { return }
 
+        if kind == "config_option_update" {
+            configUpdate = .object(update)
+            return
+        }
+        // Ignore historical replay updates emitted during `session/load` before a turn starts.
+        guard continuation != nil else { return }
+
         switch kind {
         case "config_option_update":
-            configUpdate = .object(update)
+            break
 
         case "agent_message_chunk":
             let text = ACPToolNormalizer.text(from: update["content"])
