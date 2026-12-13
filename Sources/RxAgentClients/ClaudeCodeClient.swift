@@ -101,6 +101,11 @@ public struct ClaudeCodeClient: AgentClient {
         reasoningLevels
     }
 
+    public func availableReasoningLevels(model: String?, workingDirectory: URL) async -> [AgentReasoningOption] {
+        guard let model, reasoningLevels == .claudeCodeEfforts else { return reasoningLevels }
+        return await availableModels().first { $0.id == model }?.reasoningLevels ?? reasoningLevels
+    }
+
     /// Warm the PATH cache so the first turn doesn't pay a login-shell round trip.
     public func prewarm() async {
         await ShellEnvironment.shared.prewarm()
@@ -305,6 +310,8 @@ public struct ClaudeCodeClient: AgentClient {
 
         if let hookSettingsPath = files.hookSettingsPath {
             arguments += ["--settings", hookSettingsPath]
+        } else if let fast = request.fastMode {
+            arguments += ["--settings", JSONValue.object(["fastMode": .bool(fast)]).jsonString]
         }
 
         if let mcpConfigPath = files.mcpConfigPath {

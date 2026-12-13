@@ -35,6 +35,7 @@ actor ACPRuntime {
         let decoder: ACPUpdateDecoder
         let agentSessionID: String
         let context: ContextKey
+        let steering: ACPSteering?
         var supportsHTTPMCP: Bool
         var modelSelection: ACPModelSelection?
         let defaultModel: String?
@@ -49,6 +50,8 @@ actor ACPRuntime {
     private var turnThreads: [UUID: AgentThreadID] = [:]
     /// Turns cancelled before their session finished starting. Prevents delayed
     /// `session/prompt` submission after startup cancellation.
+    private var prompting = Set<UUID>()
+    private var pendingSteers: [UUID: Task<JSONValue?, Never>] = [:]
     private var cancelledTurns: Set<UUID> = []
 
     // MARK: - Session acquisition
@@ -233,6 +236,7 @@ actor ACPRuntime {
                 decoder: decoder,
                 agentSessionID: agentSessionID,
                 context: context,
+                steering: ACPSteering(initResult, client: client.id),
                 supportsHTTPMCP: supportsHTTP,
                 modelSelection: selection,
                 defaultModel: selection?.currentModel,
@@ -385,6 +389,30 @@ actor ACPRuntime {
         entries[threadID] = entry
     }
 
+    func probeModels(for request: AgentSendRequest, client: ACPClient) async -> [AgentModelOption] {
+        let (_, continuation) = AsyncStream<AgentEvent>.makeStream()
+        defer {
+            continuation.finish()
+            turnThreads.removeValue(forKey: request.turnID)
+        }
+        do {
+            _ = try await session(for: request, client: client, continuation: continuation, applyMode: false)
+        } catch { return [] }
+        var models = [AgentModelOption]()
+        if var entry = entries[request.threadID], let selection = entry.modelSelection {
+            for model in selection.options {
+                guard !Task.isCancelled else { break }
+                do {
+                    try await applyModel(model.id, to: &entry)
+                    models.append(AgentModelOption(id: model.id, displayName: model.displayName,
+                        modelDescription: model.modelDescription, reasoningLevels: entry.reasoning?.options ?? []))
+                } catch { models.append(model) }
+            }
+        }
+        await end(threadID: request.threadID)
+        return models
+    }
+
     func probeReasoning(for request: AgentSendRequest, client: ACPClient) async -> [AgentReasoningOption] {
         let (_, continuation) = AsyncStream<AgentEvent>.makeStream()
         defer {
@@ -430,7 +458,77 @@ actor ACPRuntime {
 
     // MARK: - Lifecycle
 
+    func prompt(_ request: AgentSendRequest, session: ACPSession, text: String) async throws -> JSONValue {
+        let id = request.turnID
+        guard turnThreads[id] == request.threadID else { throw CancellationError() }
+        prompting.insert(id)
+        defer {
+            prompting.remove(id)
+            pendingSteers.removeValue(forKey: id)?.cancel()
+            turnThreads.removeValue(forKey: id)
+        }
+        let result = try await session.connection.request("session/prompt", params: .object([
+            "sessionId": .string(session.agentSessionID),
+            "prompt": ACPSteering.blocks(text, request.attachments),
+        ]))
+        prompting.remove(id)
+        // Overlapping prompts share one decoder. Keep it alive until both finish.
+        return await pendingSteers[id]?.value ?? result
+    }
+
+    func canSteer(_ id: UUID) async -> Bool {
+        guard let thread = turnThreads[id], let entry = entries[thread], let mode = entry.steering else { return false }
+        if mode == .overlap, await entry.decoder.pendingPermissions > 0 { return false }
+        return prompting.contains(id) && turnThreads[id] == thread && pendingSteers[id] == nil
+    }
+
+    func steer(_ id: UUID, text: String, attachments: [AgentAttachment]) async -> ACPSteeringOutcome {
+        guard await canSteer(id), !Task.isCancelled, pendingSteers[id] == nil, prompting.contains(id),
+              let thread = turnThreads[id], let entry = entries[thread], let mode = entry.steering
+        else { return .declined }
+        let (stream, reply) = AsyncStream<ACPSteeringOutcome>.makeStream()
+        let params = mode.params(session: entry.agentSessionID, text: text, attachments: attachments)
+        let operation = Task<JSONValue?, Never> {
+            defer {
+                pendingSteers[id] = nil
+                reply.finish()
+            }
+            do {
+                let result = try await entry.connection.request(mode.method, params: params)
+                if mode == .overlap {
+                    reply.yield(.injected)
+                    return result
+                }
+                switch result["outcome"]?.stringValue {
+                case "injected": reply.yield(.injected)
+                case "promptRequired": reply.yield(.declined)
+                default: reply.yield(.unconfirmed)
+                }
+            } catch let error as JSONRPCConnection.JSONRPCError {
+                reply.yield(mode == .overlap || [-32600, -32601, -32602].contains(error.code) ? .declined : .unconfirmed)
+            } catch {
+                reply.yield(.unconfirmed)
+            }
+            return nil
+        }
+        pendingSteers[id] = operation
+        let timer = Task {
+            try? await Task.sleep(for: mode == .overlap ? .milliseconds(200) : .seconds(5))
+            guard !Task.isCancelled else { return }
+            if mode == .overlap {
+                reply.yield(.injected)
+            } else {
+                reply.yield(.unconfirmed)
+                operation.cancel()
+            }
+        }
+        defer { timer.cancel() }
+        for await outcome in stream { return outcome }
+        return .unconfirmed
+    }
+
     func cancel(turnID: UUID) async {
+        pendingSteers[turnID]?.cancel()
         guard let threadID = turnThreads.removeValue(forKey: turnID),
               let entry = entries[threadID]
         else {

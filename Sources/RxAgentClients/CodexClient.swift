@@ -102,6 +102,11 @@ public struct CodexClient: AgentClient {
         reasoningLevels
     }
 
+    public func availableReasoningLevels(model: String?, workingDirectory: URL) async -> [AgentReasoningOption] {
+        guard let model, reasoningLevels == .codexEfforts else { return reasoningLevels }
+        return await availableModels().first { $0.id == model }?.reasoningLevels ?? reasoningLevels
+    }
+
     // MARK: - Send
 
     public func send(_ request: AgentSendRequest) -> AsyncStream<AgentEvent> {
@@ -417,6 +422,7 @@ public struct CodexClient: AgentClient {
             "approvalsReviewer": .string(effectiveApprovalsReviewer(request)),
         ]
         if let model = request.model { params["model"] = .string(model) }
+        if let fast = request.fastMode { params["serviceTierForTurn"] = .string(fast ? "priority" : "default") }
         return .object(params)
     }
 

@@ -99,7 +99,10 @@ enum ClaudeModelList {
             return AgentModelOption(
                 id: id,
                 displayName: entry["displayName"]?.stringValue ?? id,
-                modelDescription: entry["description"]?.stringValue
+                modelDescription: entry["description"]?.stringValue,
+                reasoningLevels: entry["supportsEffort"]?.boolValue == false ? [] :
+                    entry["supportedEffortLevels"]?.arrayValue.map { .levels($0.compactMap(\.stringValue)) },
+                fastModeDefault: entry["supportsFastMode"]?.boolValue == true ? false : nil
             )
         }
     }
@@ -136,6 +139,38 @@ enum ClaudeModelList {
 // MARK: - Codex
 
 enum CodexModelList {
+    static func levels(_ model: JSONValue) -> [AgentReasoningOption]? {
+        let options = model["supportedReasoningEfforts"] ?? model["supported_reasoning_levels"]
+        var seen = Set<String>()
+        return options?.arrayValue?.compactMap { option in
+            guard let id = (option["reasoningEffort"] ?? option["effort"])?.stringValue,
+                  !id.isEmpty, seen.insert(id).inserted else { return nil }
+            return AgentReasoningOption(id: id, displayName: id.capitalized,
+                                        levelDescription: option["description"]?.stringValue)
+        }
+    }
+
+    static func fastDefault(_ model: JSONValue) -> Bool? {
+        let tiers = (model["serviceTiers"] ?? model["service_tiers"])?.arrayValue
+        let speeds = (model["additionalSpeedTiers"] ?? model["additional_speed_tiers"])?.arrayValue
+        guard tiers?.contains(where: { $0["id"]?.stringValue == "priority" }) ?? (speeds?.contains(.string("fast")) == true)
+        else { return nil }
+        return (model["defaultServiceTier"] ?? model["default_service_tier"])?.stringValue == "priority"
+    }
+
+    // Some app-server versions omit service tiers. Only enrich account-visible models.
+    static func enrich(_ models: [AgentModelOption], catalog: JSONValue) -> [AgentModelOption] {
+        let entries = catalog["models"]?.arrayValue ?? []
+        return models.map { model in
+            guard let entry = entries.first(where: {
+                $0["slug"]?.stringValue == model.id && $0["visibility"]?.stringValue != "hidden"
+            }) else { return model }
+            return AgentModelOption(id: model.id, displayName: model.displayName, modelDescription: model.modelDescription,
+                                    reasoningLevels: model.reasoningLevels ?? levels(entry),
+                                    fastModeDefault: model.fastModeDefault ?? fastDefault(entry))
+        }
+    }
+
     /// Far more than any account has; only here so a misbehaving server can't loop forever.
     private static let maximumPages = 20
 
@@ -147,7 +182,8 @@ enum CodexModelList {
             return AgentModelOption(
                 id: id,
                 displayName: entry["displayName"]?.stringValue ?? id,
-                modelDescription: entry["description"]?.stringValue
+                modelDescription: entry["description"]?.stringValue,
+                reasoningLevels: levels(entry), fastModeDefault: fastDefault(entry)
             )
         }
         return (models, result["nextCursor"]?.stringValue)
@@ -170,7 +206,16 @@ enum CodexModelList {
             let models = try await listAll(connection)
             await connection.close()
             await process.terminate()
-            return models
+            guard !models.isEmpty, !Task.isCancelled,
+                  let probe = try? ManagedProcess.launch(executable: binary, arguments: ["debug", "models"],
+                      environment: environment, workingDirectory: FileManager.default.temporaryDirectory.path)
+            else { return models }
+            probe.closeStdin()
+            var lines = [String]()
+            for await line in probe.stdoutLines() { lines.append(line) }
+            await probe.terminate()
+            guard let catalog = JSONValue(jsonString: lines.joined(separator: "\n")) else { return models }
+            return enrich(models, catalog: catalog)
         } catch {
             await connection.close()
             await process.terminate()

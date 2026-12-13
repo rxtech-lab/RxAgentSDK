@@ -66,6 +66,11 @@ struct CLIModelCatalogTests {
     func accountCatalogs() async throws {
         let fixture = try Fixture("""
         import os
+        if sys.argv[1:] == ['debug', 'models']:
+            model = os.path.basename(os.environ['CODEX_HOME'])
+            tier = 'priority' if model == 'work' else 'default'
+            print(json.dumps({'models': [{'slug': model, 'additional_speed_tiers': ['fast'], 'default_service_tier': tier}]}))
+            sys.exit(0)
         for line in sys.stdin:
             request = json.loads(line)
             if 'request_id' in request:
@@ -83,9 +88,12 @@ struct CLIModelCatalogTests {
             let claude = ClaudeCodeClient(binaryPath: fixture.binary.path, accountDirectory: directory)
             let codex = CodexClient(binaryPath: fixture.binary.path, accountDirectory: directory)
             #expect(await claude.availableModels().map(\.id) == [name])
-            #expect(await codex.availableModels().map(\.id) == [name])
+            let options = await codex.availableModels()
+            #expect(options.map(\.id) == [name])
+            #expect(options.first?.fastModeDefault == (name == "work"))
         }
-        #expect(fixture.launches == 4)
+        // Each account launches Claude, Codex app-server and Codex debug models once.
+        #expect(fixture.launches == 6)
     }
 
     @Test("A CLI that can't answer gets the fallback, and is asked again next time")

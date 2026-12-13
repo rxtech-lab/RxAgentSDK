@@ -255,6 +255,15 @@ can't answer, you get `fallbackModels`, a fixed list that may not suit the accou
 A sandboxed app's children inherit its sandbox, so such an app should call this from
 wherever it already runs its agents.
 
+Each `AgentModelOption` can report `reasoningLevels` and `fastModeDefault`.
+A missing level list means unknown support. An empty list disables the effort picker.
+Show a Fast mode control when the default is non-nil. Set `agent.fastMode` or
+`AgentSendRequest.fastMode` to override it for Claude Code and Codex. Leave it
+nil to preserve provider settings. Changing the model clears the agent's override.
+
+Use `availableModels(workingDirectory:)` for workspace-specific discovery.
+ACP probes the advertised models in a separate session without sending prompts.
+
 ACP clients apply `agent.model` (or `AgentSendRequest.model`) before each prompt,
 including turns that reuse a session. Model choices are discovered from the session's
 `configOptions` model selector, including grouped options, or legacy
@@ -262,6 +271,12 @@ including turns that reuse a session. Model choices are discovered from the sess
 `session/set_model` as appropriate. Setting the model to `nil` restores the model
 reported when the session was created. Unsupported or rejected choices fail the turn
 before a prompt is sent; they do not silently fall back to another model.
+
+Call `await client.canSteer(turn:)` before offering mid-turn input. Claude Code
+and Codex advertise static support. ACP checks the active adapter and session.
+Compatible Codex and Claude adapters use `_session/steering`. Antigravity 1.5+
+uses an overlapping prompt. For ACP, `steerOutcome` distinguishes injection,
+refusal and uncertain delivery. Only retry a refusal to avoid duplicate messages.
 
 `AgentChatView` includes reasoning and model controls in its composer.
 Hosts can also embed the standalone pickers.

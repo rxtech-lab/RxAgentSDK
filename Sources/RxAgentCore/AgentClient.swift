@@ -95,6 +95,8 @@ public struct AgentSendRequest: Sendable {
     /// vocabulary (Codex has `minimal`, Claude has `xhigh` and `max`), and a
     /// host-supplied provider must be able to name its own.
     public let effort: String?
+    /// Nil leaves the provider's speed setting unchanged.
+    public let fastMode: Bool?
     public let permissionMode: PermissionMode
     public let planMode: Bool
     /// Rendered once by `Agent`. Claude consumes it via `--append-system-prompt`;
@@ -151,6 +153,7 @@ public struct AgentSendRequest: Sendable {
         workingDirectory: URL,
         model: String? = nil,
         effort: String? = nil,
+        fastMode: Bool? = nil,
         permissionMode: PermissionMode = .default,
         planMode: Bool = false,
         contextText: String = "",
@@ -172,6 +175,7 @@ public struct AgentSendRequest: Sendable {
         self.workingDirectory = workingDirectory
         self.model = model
         self.effort = effort
+        self.fastMode = fastMode
         self.permissionMode = permissionMode
         self.planMode = planMode
         self.contextText = contextText
@@ -231,6 +235,7 @@ public protocol AgentClient: Sendable {
     func isAvailable() async -> Bool
 
     func availableModels() async -> [AgentModelOption]
+    func availableModels(workingDirectory: URL) async -> [AgentModelOption]
 
     /// The reasoning-effort levels this client accepts, in ascending order of
     /// effort. Empty means the client has no such dial, and UI should offer no
@@ -249,6 +254,9 @@ public protocol AgentClient: Sendable {
     /// User-initiated stop. Should cause the stream to end with `.turnEnded`
     /// or `.failed(.cancelled)`.
     func cancel(turn: UUID) async
+
+    /// ACP negotiates steering at initialization. Other clients advertise static support.
+    func canSteer(turn: UUID) async -> Bool
 
     /// Delivers extra user input to a turn that is still running, without
     /// cancelling it. Returns `false` when the client can't steer, or when the
@@ -270,11 +278,13 @@ public extension AgentClient {
     var sessionScope: String? { nil }
     func isAvailable() async -> Bool { true }
     func availableModels() async -> [AgentModelOption] { [] }
+    func availableModels(workingDirectory: URL) async -> [AgentModelOption] { await availableModels() }
     func availableReasoningLevels() async -> [AgentReasoningOption] { [] }
     func availableReasoningLevels(model: String?, workingDirectory: URL) async -> [AgentReasoningOption] {
         await availableReasoningLevels()
     }
     func endSession(thread: AgentThreadID) async {}
+    func canSteer(turn: UUID) async -> Bool { capabilities.contains(.steering) }
     func steer(turn: UUID, prompt: String, attachments: [AgentAttachment]) async -> Bool { false }
     func updatePermissionMode(turn: UUID, mode: PermissionMode) async {}
 }

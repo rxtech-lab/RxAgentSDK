@@ -93,6 +93,9 @@ struct ReasoningEffortTests {
         """.write(to: script, atomically: true, encoding: .utf8)
         let client = ACPClient(command: "/usr/bin/python3", args: [script.path, log.path],
                                displayName: "Fixture", id: .acp("thinking"))
+        let batch = await client.availableModels(workingDirectory: root)
+        #expect(batch.map(\.id) == ["default", "expert"])
+        #expect(batch.map { $0.reasoningLevels?.map(\.id) } == [["quick"], ["quick", "deep"]])
         let levels = await client.availableReasoningLevels(model: "expert", workingDirectory: root)
         #expect(levels.map(\.id) == ["quick", "deep"])
         #expect(levels.last?.levelDescription == "Thorough reasoning")
