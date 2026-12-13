@@ -128,12 +128,14 @@ public struct CodexMCPInventoryVerifier: Sendable {
         return .ready
     }
 
-    /// Build isolated thread `config` overrides from `config/read`'s `config` object.
+    /// Build isolated thread `config` overrides from `config/read`'s `config` object
+    /// and any per-plugin MCP server overrides discovered from `plugin/installed` + `plugin/read`.
     public static func isolatedThreadConfig(
         from config: JSONValue?,
         requiredBridgeName: String?,
         allowsComputerUsePlugin: Bool = false,
-        computerUsePluginOnly: Bool = false
+        computerUsePluginOnly: Bool = false,
+        pluginMCPOverrides: [String: JSONValue] = [:]
     ) -> [String: JSONValue]? {
         guard config?.objectValue != nil else { return nil }
         let effective = config?["mcp_servers"]?.objectValue ?? [:]
@@ -152,19 +154,37 @@ public struct CodexMCPInventoryVerifier: Sendable {
             servers[name] = .object(fields)
         }
         var overrides: [String: JSONValue] = ["mcp_servers": .object(servers)]
-        if let plugins = config?["plugins"]?.objectValue, !plugins.isEmpty {
-            var filtered: [String: JSONValue] = [:]
-            for (id, value) in plugins {
-                if computerUsePluginOnly && id != CodexMCPVerificationPolicy.computerUsePluginID {
-                    filtered[id] = .object(["enabled": .bool(false)])
-                } else if id == CodexMCPVerificationPolicy.computerUsePluginID && !allowsComputerUsePlugin {
-                    filtered[id] = .object(["mcp_servers": .object([
-                        CodexMCPVerificationPolicy.computerUseServerName: .object(["enabled": .bool(false)])
-                    ])])
-                } else {
-                    filtered[id] = withoutNulls(value)
-                }
+        let computerUsePolicy: JSONValue = allowsComputerUsePlugin
+            ? .object(["default_tools_approval_mode": .string("prompt")])
+            : .object(["enabled": .bool(false)])
+        var filtered: [String: JSONValue] = [:]
+        for (id, value) in config?["plugins"]?.objectValue ?? [:] {
+            if computerUsePluginOnly && id != CodexMCPVerificationPolicy.computerUsePluginID {
+                filtered[id] = .object(["enabled": .bool(false)])
+            } else if id == CodexMCPVerificationPolicy.computerUsePluginID {
+                var fields = withoutNulls(value).objectValue ?? [:]
+                fields["mcp_servers"] = .object([
+                    CodexMCPVerificationPolicy.computerUseServerName: computerUsePolicy,
+                ])
+                filtered[id] = .object(fields)
+            } else {
+                filtered[id] = withoutNulls(value)
             }
+        }
+        for (id, value) in pluginMCPOverrides {
+            if value["enabled"] == .bool(false) {
+                filtered[id] = .object(["enabled": .bool(false)])
+            } else if var existing = filtered[id]?.objectValue,
+                      let patch = value.objectValue {
+                for (key, patchValue) in patch {
+                    existing[key] = withoutNulls(patchValue)
+                }
+                filtered[id] = .object(existing)
+            } else {
+                filtered[id] = withoutNulls(value)
+            }
+        }
+        if !filtered.isEmpty {
             overrides["plugins"] = .object(filtered)
         }
         return overrides
@@ -177,16 +197,86 @@ public struct CodexMCPInventoryVerifier: Sendable {
         return value
     }
 
+    /// Query `plugin/installed` and `plugin/read` over an active Codex JSON-RPC connection
+    /// to build per-plugin `mcp_servers` isolation overrides before `thread/start`.
+    static func discoverPluginMCPOverrides(
+        connection: JSONRPCConnection,
+        cwd: String,
+        config: JSONValue?,
+        policy: CodexMCPVerificationPolicy
+    ) async throws -> [String: JSONValue] {
+        guard config?["features"]?["plugins"]?.boolValue != false else { return [:] }
+        try Task.checkCancellation()
+        let installed = try await connection.request("plugin/installed", params: .object([
+            "cwds": .array([.string(cwd)]),
+        ]))
+        guard let marketplaces = installed["marketplaces"]?.arrayValue else {
+            return [:]
+        }
+        if let loadErrors = installed["marketplaceLoadErrors"]?.arrayValue, !loadErrors.isEmpty {
+            throw VerificationError("Codex could not enumerate its installed plugins.")
+        }
+
+        let computerUsePolicy: JSONValue = policy.allowsComputerUsePlugin
+            ? .object(["default_tools_approval_mode": .string("prompt")])
+            : .object(["enabled": .bool(false)])
+
+        var overrides: [String: JSONValue] = [:]
+        for marketplace in marketplaces {
+            for plugin in marketplace["plugins"]?.arrayValue ?? []
+            where plugin["enabled"]?.boolValue == true {
+                try Task.checkCancellation()
+                guard let pluginID = plugin["id"]?.stringValue,
+                      let name = plugin["name"]?.stringValue else {
+                    throw VerificationError("An enabled Codex plugin has no identifier.")
+                }
+                if policy.computerUsePluginOnly, pluginID != CodexMCPVerificationPolicy.computerUsePluginID {
+                    overrides[pluginID] = .object(["enabled": .bool(false)])
+                    continue
+                }
+                var params: [String: JSONValue] = ["pluginName": .string(name)]
+                if let path = marketplace["path"]?.stringValue {
+                    params["marketplacePath"] = .string(path)
+                } else if let remoteName = marketplace["name"], !remoteName.isNull {
+                    params["remoteMarketplaceName"] = remoteName
+                }
+                let detail = try await connection.request("plugin/read", params: .object(params))
+                guard let servers = detail["plugin"]?["mcpServers"]?.arrayValue else {
+                    throw VerificationError("Could not read MCP server declarations for \(pluginID).")
+                }
+                var serverPolicy: [String: JSONValue] = [:]
+                for server in servers {
+                    guard let serverName = server.stringValue else {
+                        throw VerificationError("Invalid MCP declaration in \(pluginID).")
+                    }
+                    let isAllowedComputerUse = pluginID == CodexMCPVerificationPolicy.computerUsePluginID
+                        && serverName == CodexMCPVerificationPolicy.computerUseServerName
+                    serverPolicy[serverName] = isAllowedComputerUse
+                        ? computerUsePolicy
+                        : .object(["enabled": .bool(false)])
+                }
+                if !serverPolicy.isEmpty {
+                    overrides[pluginID] = .object(["mcp_servers": .object(serverPolicy)])
+                }
+            }
+        }
+        return overrides
+    }
+
     /// Verify MCP inventory over an active Codex JSON-RPC connection before `turn/start`.
     static func verify(
         connection: JSONRPCConnection,
+        threadID: String,
         policy: CodexMCPVerificationPolicy
     ) async throws {
         var verifier = CodexMCPInventoryVerifier(policy: policy)
         var cursor: String?
         while true {
             try Task.checkCancellation()
-            var params: [String: JSONValue] = [:]
+            var params: [String: JSONValue] = [
+                "threadId": .string(threadID),
+                "detail": .string("toolsAndAuthOnly"),
+            ]
             if let cursor { params["cursor"] = .string(cursor) }
             let page = try await connection.request("mcpServerStatus/list", params: .object(params))
             switch try verifier.advance(after: page) {

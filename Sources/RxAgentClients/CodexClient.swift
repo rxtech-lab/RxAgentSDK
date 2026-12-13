@@ -199,11 +199,18 @@ public struct CodexClient: AgentClient {
                 let configResult = try await connection.request("config/read", params: .object([
                     "cwd": .string(request.workingDirectory.path),
                 ]))
+                let pluginOverrides = try await CodexMCPInventoryVerifier.discoverPluginMCPOverrides(
+                    connection: connection,
+                    cwd: request.workingDirectory.path,
+                    config: configResult["config"],
+                    policy: policy
+                )
                 guard let isolated = CodexMCPInventoryVerifier.isolatedThreadConfig(
                     from: configResult["config"],
                     requiredBridgeName: policy.requiredBridgeName,
                     allowsComputerUsePlugin: policy.allowsComputerUsePlugin,
-                    computerUsePluginOnly: policy.computerUsePluginOnly
+                    computerUsePluginOnly: policy.computerUsePluginOnly,
+                    pluginMCPOverrides: pluginOverrides
                 ) else {
                     throw CodexMCPInventoryVerifier.VerificationError(
                         "Codex did not return a valid MCP configuration for isolation."
@@ -233,7 +240,11 @@ public struct CodexClient: AgentClient {
             }
 
             if let policy = mcpVerification {
-                try await CodexMCPInventoryVerifier.verify(connection: connection, policy: policy)
+                try await CodexMCPInventoryVerifier.verify(
+                    connection: connection,
+                    threadID: threadID,
+                    policy: policy
+                )
             }
             guard !Task.isCancelled else { throw CancellationError() }
 
