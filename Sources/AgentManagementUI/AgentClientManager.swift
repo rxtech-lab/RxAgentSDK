@@ -2,9 +2,59 @@
 import AppKit
 import Observation
 import RxAgentClients
+import RxAgentCore
 import RxAgentProcess
 
 typealias NativeRuntime = AgentRuntimeInstaller.Runtime
+
+/// Observable readiness state for any managed agent client, suitable for
+/// onboarding, Settings, and chat composer pickers.
+public struct AgentClientReadiness: Sendable, Equatable {
+    public enum State: String, Sendable, Equatable {
+        case notInstalled
+        case incompleteConfiguration
+        case authRequired
+        case authExpired
+        case authenticating
+        case ready
+        case disabled
+    }
+
+    public let clientID: AgentClientID
+    public let state: State
+    public let installedVersion: String?
+    public let latestVersion: String?
+    public let updateVersion: String?
+    public let executablePath: String?
+    public let isManaged: Bool
+    public let isSignedIn: Bool
+    public let activeAccountName: String?
+    public let activeAccountIdentity: String?
+
+    public init(
+        clientID: AgentClientID,
+        state: State,
+        installedVersion: String? = nil,
+        latestVersion: String? = nil,
+        updateVersion: String? = nil,
+        executablePath: String? = nil,
+        isManaged: Bool = false,
+        isSignedIn: Bool = false,
+        activeAccountName: String? = nil,
+        activeAccountIdentity: String? = nil
+    ) {
+        self.clientID = clientID
+        self.state = state
+        self.installedVersion = installedVersion
+        self.latestVersion = latestVersion
+        self.updateVersion = updateVersion
+        self.executablePath = executablePath
+        self.isManaged = isManaged
+        self.isSignedIn = isSignedIn
+        self.activeAccountName = activeAccountName
+        self.activeAccountIdentity = activeAccountIdentity
+    }
+}
 
 /// Runtime state for AgentClientSettingsView. Keep this object in the host to
 /// share the configured clients between the settings window and the chat.
@@ -19,14 +69,175 @@ public final class AgentClientManager {
 
     var native: [NativeRuntime: NativeAgentRuntime.Installation] = [:]
     var signedIn: Set<String> = []
+    var accountIdentities: [String: String] = [:]
     var nativeAccounts: [String: NativeAccounts] = [:]
     var expiredAccounts: Set<UUID> = []
+    var authenticatingClientIDs: Set<AgentClientID> = []
     var latest: [String: String] = [:]
     var registryError: String?
     var storageError: String?
     var refreshing = false
     var loaded = false
     var environmentOnly = false
+
+    public var isRefreshing: Bool { refreshing }
+    public var hasLoaded: Bool { loaded }
+    public var lastStorageError: String? { storageError }
+    public var lastRegistryError: String? { registryError }
+    public var isAntigravityEnvironmentOnly: Bool { environmentOnly }
+
+    public func nativeInstallation(for runtime: AgentRuntimeInstaller.Runtime) -> NativeAgentRuntime.Installation? {
+        native[runtime]
+    }
+
+    public func isSignedIn(for clientID: AgentClientID) -> Bool {
+        clientRow(for: clientID)?.signedIn ?? false
+    }
+
+    public func activeAccountExpired(for clientID: AgentClientID) -> Bool {
+        guard let row = clientRow(for: clientID), let active = activeAccount(for: row) else { return false }
+        return expiredAccounts.contains(active.id)
+    }
+
+    public func activeAccountIdentity(for clientID: AgentClientID) -> String? {
+        guard let row = clientRow(for: clientID) else { return nil }
+        if let active = activeAccount(for: row) {
+            return accountIdentities["\(row.id)::\(active.id.uuidString)"]
+        }
+        return accountIdentities[row.id]
+    }
+
+    public func latestVersion(for clientID: AgentClientID) -> String? {
+        clientRow(for: clientID)?.latest
+    }
+
+    public func updateAvailable(for clientID: AgentClientID) -> String? {
+        clientRow(for: clientID)?.update
+    }
+
+    public func readiness(for clientID: AgentClientID) -> AgentClientReadiness {
+        guard let row = clientRow(for: clientID) else {
+            return AgentClientReadiness(clientID: clientID, state: .notInstalled)
+        }
+        let active = activeAccount(for: row)
+        let identity = activeAccountIdentity(for: clientID)
+        let state: AgentClientReadiness.State
+        if row.profile?.enabled == false {
+            state = .disabled
+        } else if !row.isInstalled {
+            state = .notInstalled
+        } else if authenticatingClientIDs.contains(clientID) {
+            state = .authenticating
+        } else if let profile = row.profile, !Self.isLaunchConfigured(profile.installation.launch) {
+            state = .incompleteConfiguration
+        } else if let active, expiredAccounts.contains(active.id) {
+            state = .authExpired
+        } else if row.kind != .acp && !row.signedIn {
+            state = .authRequired
+        } else {
+            state = .ready
+        }
+        return AgentClientReadiness(
+            clientID: clientID,
+            state: state,
+            installedVersion: row.version,
+            latestVersion: row.latest,
+            updateVersion: row.update,
+            executablePath: row.path,
+            isManaged: row.removable,
+            isSignedIn: row.signedIn,
+            activeAccountName: active?.name,
+            activeAccountIdentity: identity
+        )
+    }
+
+    private static func isLaunchConfigured(_ launch: ACPClient.Launch) -> Bool {
+        switch launch {
+        case .binary(let path, _): !path.isEmpty && FileManager.default.isExecutableFile(atPath: path)
+        case .npx(let package, _), .uvx(let package, _): !package.isEmpty
+        case .custom(let command, _): !command.isEmpty
+        }
+    }
+
+    /// Strict client lookup by identifier. Never falls back to another ACP client.
+    public func client(for clientID: AgentClientID) throws -> (any AgentClient)? {
+        if let storageError { throw ClientError(storageError) }
+        switch clientID {
+        case .claudeCode:
+            guard let installation = native[.claude] else { return nil }
+            return ClaudeCodeClient(
+                binaryPath: installation.executablePath,
+                accountDirectory: activeAccountDirectory(for: .claude)
+            )
+        case .codex:
+            guard let installation = native[.codex] else { return nil }
+            return CodexClient(
+                binaryPath: installation.executablePath,
+                accountDirectory: activeAccountDirectory(for: .codex)
+            )
+        case .antigravity:
+            guard let agy = antigravity else { return nil }
+            return ACPClient(
+                command: agy.executablePath,
+                args: agy.arguments,
+                displayName: "Google Antigravity",
+                id: .antigravity,
+                capabilities: .antigravityDefaults,
+                readTextFileCapability: false,
+                writeTextFileCapability: false
+            )
+        default:
+            guard let profile = profiles.first(where: {
+                $0.enabled && (AgentClientID.acp($0.id) == clientID ||
+                    ($0.installation.registryID.map { AgentClientID.acp($0) } == clientID))
+            }) else { return nil }
+            return try store.makeClient(for: profile)
+        }
+    }
+
+    public func availableVersions(for clientID: AgentClientID) async throws -> [String] {
+        guard let row = clientRow(for: clientID) else { throw ACPClientRegistry.InstallError.incompatible }
+        return try await versions(row)
+    }
+
+    public func install(
+        clientID: AgentClientID,
+        version: String = "latest",
+        progress: (@Sendable (ClientTransfer) -> Void)? = nil
+    ) async throws {
+        guard let row = clientRow(for: clientID) else { throw ACPClientRegistry.InstallError.incompatible }
+        try await install(row, version: version, progress: progress ?? { _ in })
+    }
+
+    public func installRegistryAgent(
+        _ entry: ACPRegistryEntry,
+        version: String? = nil,
+        replacing profileID: String? = nil,
+        progress: (@Sendable (ClientTransfer) -> Void)? = nil
+    ) async throws -> ACPClientProfile {
+        let existing = profileID.flatMap { id in profiles.first { $0.id == id } }
+        let item = try await registry.install(entry, version: version, replacing: existing?.installation) {
+            progress?(.init($0))
+        }
+        var profile = existing ?? ACPClientProfile(installation: item)
+        profile.installation = item
+        try save(profile)
+        return profile
+    }
+
+    public func remove(clientID: AgentClientID) async throws {
+        guard let row = clientRow(for: clientID) else { throw ACPClientRegistry.InstallError.wrongClient }
+        try await remove(row)
+    }
+
+    public func checkForUpdates(clientID: AgentClientID, force: Bool = true) async throws {
+        guard let row = clientRow(for: clientID) else { return }
+        try await check(row, force: force)
+    }
+
+    public func saveProfile(_ profile: ACPClientProfile, credentials: [String: String] = [:]) throws {
+        try save(profile, credentials: credentials)
+    }
 
     public init(store: ACPClientStore = .init(), registry: ACPClientRegistry = .shared) {
         self.store = store
@@ -94,6 +305,8 @@ public final class AgentClientManager {
         guard !refreshing else { return }
         refreshing = true
         defer { refreshing = false }
+        await AgentRuntimeInstaller.shared.recoverInterruptedInstallations()
+        await registry.recoverInterruptedInstallations()
         do {
             try reloadProfiles()
             storageError = nil
@@ -116,16 +329,37 @@ public final class AgentClientManager {
         let cli = NativeAgentRuntime(runtime)
         let result = await cli.discover()
         native[runtime] = result
-        if result != nil, await cli.isSignedIn() { signedIn.insert(runtime.rawValue) }
-        else { signedIn.remove(runtime.rawValue) }
+        if result != nil {
+            let identity = await cli.accountIdentity()
+            if identity.isSignedIn {
+                signedIn.insert(runtime.rawValue)
+                if let id = identity.identifier {
+                    accountIdentities[runtime.rawValue] = id
+                } else {
+                    accountIdentities.removeValue(forKey: runtime.rawValue)
+                }
+            } else {
+                signedIn.remove(runtime.rawValue)
+                accountIdentities.removeValue(forKey: runtime.rawValue)
+            }
+        } else {
+            signedIn.remove(runtime.rawValue)
+            accountIdentities.removeValue(forKey: runtime.rawValue)
+        }
         guard let result else { return }
         for account in nativeAccounts[runtime.rawValue]?.accounts ?? [] {
             let scoped = NativeAgentRuntime(runtime, binaryPath: result.executablePath,
                                             accountDirectory: store.accountDirectory(for: account))
-            let connected = await scoped.isSignedIn()
+            let identity = await scoped.accountIdentity()
             guard !Task.isCancelled else { return }
-            if connected { expiredAccounts.remove(account.id) }
-            else { expiredAccounts.insert(account.id) }
+            let key = "\(runtime.rawValue)::\(account.id.uuidString)"
+            if identity.isSignedIn {
+                expiredAccounts.remove(account.id)
+                if let id = identity.identifier { accountIdentities[key] = id }
+            } else {
+                expiredAccounts.insert(account.id)
+                accountIdentities.removeValue(forKey: key)
+            }
         }
     }
 
@@ -134,10 +368,16 @@ public final class AgentClientManager {
         antigravity = await AntigravityRuntime.shared.discoverOfficialCLI()
         if previous != antigravity { revision += 1 }
         signedIn.remove("agy")
+        accountIdentities.removeValue(forKey: "agy")
         environmentOnly = false
         guard let antigravity else { return }
         let status = await AntigravityRuntime.shared.accountStatus(for: antigravity)
-        if status.isSignedInWithGoogle { signedIn.insert("agy") }
+        if status.isSignedInWithGoogle {
+            signedIn.insert("agy")
+            if let email = status.accountEmail ?? status.accountLabel {
+                accountIdentities["agy"] = email.lowercased()
+            }
+        }
         environmentOnly = status.state == .environmentCredentialsOnly
     }
 

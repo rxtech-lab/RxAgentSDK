@@ -91,8 +91,47 @@ public actor AgentRuntimeInstaller {
     }
 
     /// Installs in flight, so a second request for the same runtime waits for
-    /// the first instead of racing it into the same folder.
-    private var inFlight: [Runtime: (version: String, task: Task<Void, Error>)] = [:]
+    /// the first and receives its live progress updates instead of racing.
+    private struct InFlightInstall {
+        let version: String
+        let task: Task<Void, Error>
+        var listeners: [@Sendable (Progress) -> Void]
+        var latestProgress: Progress?
+    }
+    private var inFlight: [Runtime: InFlightInstall] = [:]
+
+    /// Recover incomplete staging or backup directories left behind if the host
+    /// terminated mid-install.
+    public func recoverInterruptedInstallations() {
+        let fm = FileManager.default
+        for runtime in [Runtime.claude, .codex] {
+            guard inFlight[runtime] == nil else { continue }
+            let root = URL(fileURLWithPath: Self.executablePath(for: runtime))
+                .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            let parent = root.deletingLastPathComponent()
+            guard let items = try? fm.contentsOfDirectory(at: parent, includingPropertiesForKeys: nil) else { continue }
+            let stagingPrefix = "\(runtime.rawValue)-staging-"
+            let backupPrefix = "\(runtime.rawValue)-backup-"
+            for item in items where item.lastPathComponent.hasPrefix(stagingPrefix) {
+                try? fm.removeItem(at: item)
+            }
+            let backups = items.filter { $0.lastPathComponent.hasPrefix(backupPrefix) }
+                .sorted { $0.lastPathComponent > $1.lastPathComponent }
+            if !fm.fileExists(atPath: root.path), let newest = backups.first {
+                try? fm.moveItem(at: newest, to: root)
+                for extra in backups.dropFirst() { try? fm.removeItem(at: extra) }
+            } else {
+                for backup in backups { try? fm.removeItem(at: backup) }
+            }
+        }
+    }
+
+    private func broadcastProgress(_ update: Progress, for runtime: Runtime) {
+        inFlight[runtime]?.latestProgress = update
+        for listener in inFlight[runtime]?.listeners ?? [] {
+            listener(update)
+        }
+    }
 
     /// Install a selected release or update the managed copy to `latest`.
     public func install(
@@ -104,13 +143,25 @@ public actor AgentRuntimeInstaller {
             guard running.version == version else {
                 throw InstallError.failed("Another version is already being installed.")
             }
+            if let progress {
+                inFlight[runtime]?.listeners.append(progress)
+                if let latest = running.latestProgress { progress(latest) }
+            }
             try await running.task.value
             return
         }
-        let task = Task {
-            try await self.performInstall(runtime, version: version, progress: progress)
+        recoverInterruptedInstallations()
+        let emit: @Sendable (Progress) -> Void = { update in
+            Task { await self.broadcastProgress(update, for: runtime) }
         }
-        inFlight[runtime] = (version, task)
+        let task = Task {
+            try await self.performInstall(runtime, version: version, progress: emit)
+        }
+        inFlight[runtime] = InFlightInstall(
+            version: version,
+            task: task,
+            listeners: progress.map { [$0] } ?? []
+        )
         defer { inFlight[runtime] = nil }
         try await withTaskCancellationHandler {
             try await task.value

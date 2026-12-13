@@ -34,6 +34,7 @@ public struct CodexClient: AgentClient {
     let configOverrides: [String]
     let environmentOverrides: [String: String]
     let reasoningLevels: [AgentReasoningOption]
+    let mcpVerification: CodexMCPVerificationPolicy?
 
     private let runtime: CodexRuntime
 
@@ -47,7 +48,8 @@ public struct CodexClient: AgentClient {
         configOverrides: [String] = [],
         environment: [String: String] = [:],
         reasoningLevels: [AgentReasoningOption] = .codexEfforts,
-        capabilities: AgentCapabilities = .codexDefaults
+        capabilities: AgentCapabilities = .codexDefaults,
+        mcpVerification: CodexMCPVerificationPolicy? = nil
     ) {
         self.id = id
         self.displayName = displayName
@@ -59,6 +61,7 @@ public struct CodexClient: AgentClient {
         self.environmentOverrides = environment
         self.reasoningLevels = reasoningLevels
         self.capabilities = capabilities
+        self.mcpVerification = mcpVerification
         self.runtime = CodexRuntime()
     }
 
@@ -188,19 +191,51 @@ public struct CodexClient: AgentClient {
             ]))
             try await connection.notify("initialized", params: .object([:]))
 
+            // When MCP verification is enabled, read the effective configuration
+            // and apply isolated thread overrides before opening the thread, then
+            // verify every page of mcpServerStatus/list before submitting turn/start.
+            var threadConfigOverride: [String: JSONValue]?
+            if let policy = mcpVerification {
+                let configResult = try await connection.request("config/read", params: .object([
+                    "cwd": .string(request.workingDirectory.path),
+                ]))
+                guard let isolated = CodexMCPInventoryVerifier.isolatedThreadConfig(
+                    from: configResult["config"],
+                    requiredBridgeName: policy.requiredBridgeName,
+                    allowsComputerUsePlugin: policy.allowsComputerUsePlugin,
+                    computerUsePluginOnly: policy.computerUsePluginOnly
+                ) else {
+                    throw CodexMCPInventoryVerifier.VerificationError(
+                        "Codex did not return a valid MCP configuration for isolation."
+                    )
+                }
+                threadConfigOverride = isolated
+            }
+
             // Resume the thread this client created earlier, or start a new one.
             let threadID: String
             if let resumeID = request.resumeSessionID {
-                let result = try await connection.request("thread/resume", params: resumeParams(request, threadID: resumeID))
+                let result = try await connection.request(
+                    "thread/resume",
+                    params: resumeParams(request, threadID: resumeID, configOverride: threadConfigOverride)
+                )
                 threadID = Self.threadID(from: result) ?? resumeID
                 // Codex accepts resume developerInstructions but can omit them from
                 // the next model request (openai/codex#19045). Update both the native
                 // baseline above and the model-visible developer context below.
                 _ = try await connection.request("thread/inject_items", params: contextUpdateParams(request, threadID: threadID))
             } else {
-                let result = try await connection.request("thread/start", params: startParams(request))
+                let result = try await connection.request(
+                    "thread/start",
+                    params: startParams(request, configOverride: threadConfigOverride)
+                )
                 threadID = Self.threadID(from: result) ?? UUID().uuidString
             }
+
+            if let policy = mcpVerification {
+                try await CodexMCPInventoryVerifier.verify(connection: connection, policy: policy)
+            }
+            guard !Task.isCancelled else { throw CancellationError() }
 
             await decoder.recordThreadID(threadID)
             continuation.yield(.sessionStarted(SessionStarted(
@@ -292,6 +327,9 @@ public struct CodexClient: AgentClient {
         var arguments = ["app-server", "--listen", "stdio://"]
             + mcpOverrides
             + configOverrides.flatMap { ["-c", $0] }
+        if mcpVerification?.disableRemoteFeatures == true {
+            arguments += ["-c", "features.apps=false", "-c", "features.remote_plugin=false"]
+        }
         if let effort, !effort.isEmpty, !pinsReasoningEffort {
             arguments += ["-c", "model_reasoning_effort=\"\(effort)\""]
         }
@@ -305,12 +343,15 @@ public struct CodexClient: AgentClient {
         }
     }
 
-    private func startParams(_ request: AgentSendRequest) -> JSONValue {
+    private func startParams(_ request: AgentSendRequest, configOverride: [String: JSONValue]? = nil) -> JSONValue {
         var params: [String: JSONValue] = [
             "cwd": .string(request.workingDirectory.path),
             "approvalPolicy": .string(effectiveApprovalPolicy(request).rawValue),
             "sandbox": .string(effectiveSandbox(request).rawValue),
         ]
+        if let configOverride {
+            params["config"] = .object(configOverride)
+        }
         // Codex has no `--append-system-prompt`; context rides on the thread as
         // developer instructions instead.
         var instructions: [String] = []
@@ -325,8 +366,8 @@ public struct CodexClient: AgentClient {
     /// Resume must refresh developer instructions at the same priority as thread/start.
     /// Repeating context in the user prompt cannot override an older developer rule
     /// (for example, a host that previously prohibited web research).
-    func resumeParams(_ request: AgentSendRequest, threadID: String) -> JSONValue {
-        var params = startParams(request).objectValue ?? [:]
+    func resumeParams(_ request: AgentSendRequest, threadID: String, configOverride: [String: JSONValue]? = nil) -> JSONValue {
+        var params = startParams(request, configOverride: configOverride).objectValue ?? [:]
         params["threadId"] = .string(threadID)
         // An empty context explicitly clears a previous host instruction.
         if params["developerInstructions"] == nil {

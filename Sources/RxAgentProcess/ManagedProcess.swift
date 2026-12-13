@@ -30,7 +30,8 @@ public actor ManagedProcess {
         executable: String,
         arguments: [String],
         environment: [String: String],
-        workingDirectory: String
+        workingDirectory: String,
+        watchParentLifetime: Bool = true
     ) throws -> ManagedProcess {
         let stdin = Pipe()
         let stdout = Pipe()
@@ -55,6 +56,10 @@ public actor ManagedProcess {
         try? stdin.fileHandleForReading.close()
         try? stdout.fileHandleForWriting.close()
         try? stderr.fileHandleForWriting.close()
+
+        if watchParentLifetime {
+            _ = try? ProcessLifetimeWatcher.watch(child: pid)
+        }
 
         let process = ManagedProcess(
             pid: pid,

@@ -158,6 +158,22 @@ public actor ACPClientRegistry {
         return installation
     }
 
+    /// Remove incomplete `.install-*` staging directories left behind if the
+    /// host exited while downloading or extracting an ACP binary.
+    public func recoverInterruptedInstallations() {
+        let fm = FileManager.default
+        guard let clients = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) else { return }
+        for clientDir in clients where Self.isDirectory(clientDir) {
+            let clientID = clientDir.lastPathComponent
+            guard !activeIDs.contains(clientID),
+                  let entries = try? fm.contentsOfDirectory(at: clientDir, includingPropertiesForKeys: nil)
+            else { continue }
+            for entry in entries where entry.lastPathComponent.hasPrefix(".install-") {
+                try? fm.removeItem(at: entry)
+            }
+        }
+    }
+
     /// Removes only SDK-owned archives. Custom commands and package manager
     /// caches belong to the caller or to the package manager.
     public func uninstall(_ installation: ACPInstallation) throws {

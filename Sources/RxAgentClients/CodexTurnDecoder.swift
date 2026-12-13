@@ -158,6 +158,28 @@ actor CodexTurnDecoder {
                 "action": .string(decision.isAllowed ? "accept" : "decline"),
             ]))
 
+        case "item/tool/requestUserInput":
+            let request = PermissionRequest(
+                id: Self.firstString(params, ["itemId", "callId", "id"]) ?? UUID().uuidString,
+                toolName: "AskUserQuestion",
+                toolInput: params.objectValue ?? [:],
+                mode: permissionMode,
+                clientID: clientID
+            )
+            continuation.yield(.permissionRequested(request))
+            let decision = await permissions.resolve(request)
+            switch decision {
+            case .allowWithInput(let updated):
+                if let answers = updated["answers"] {
+                    return .success(.object(["answers": answers]))
+                }
+                return .success(updated)
+            case .allow, .allowSessionTool, .allowAlwaysCommand, .allowAndSetMode:
+                return .success(.object(["answers": .object([:])]))
+            case .deny, .denyWithReason:
+                return .failure(JSONRPCConnection.JSONRPCError(code: -32000, message: "User declined question."))
+            }
+
         default:
             return .failure(.methodNotFound)
         }

@@ -91,16 +91,54 @@ public struct NativeAgentRuntime: Sendable {
         )
     }
 
+    /// Non-secret account continuity metadata reported by the native CLI.
+    public struct AccountIdentity: Sendable, Equatable {
+        public let isSignedIn: Bool
+        public let identifier: String?
+        public let email: String?
+
+        public init(isSignedIn: Bool, identifier: String? = nil, email: String? = nil) {
+            self.isSignedIn = isSignedIn
+            self.identifier = identifier
+            self.email = email
+        }
+    }
+
     /// Codex reports its login status through its exit code. Claude prints JSON.
     public func isSignedIn() async -> Bool {
-        guard let binary = await executablePath() else { return false }
+        await accountIdentity().isSignedIn
+    }
+
+    /// Reads non-secret account identity metadata without exposing credentials.
+    public func accountIdentity() async -> AccountIdentity {
+        guard let binary = await executablePath() else { return AccountIdentity(isSignedIn: false) }
         switch runtime {
         case .codex:
-            return (try? await command(binary, ["login", "status"])) != nil
+            guard let output = try? await command(binary, ["login", "status"]) else {
+                return AccountIdentity(isSignedIn: false)
+            }
+            let email = Self.extractEmail(from: output)
+            return AccountIdentity(isSignedIn: true, identifier: email, email: email)
         case .claude:
-            guard let output = try? await command(binary, ["auth", "status"]) else { return false }
-            return JSONValue(jsonString: output)?["loggedIn"]?.boolValue == true
+            guard let output = try? await command(binary, ["auth", "status"]),
+                  let json = JSONValue(jsonString: output) else {
+                return AccountIdentity(isSignedIn: false)
+            }
+            let loggedIn = json["loggedIn"]?.boolValue == true
+            guard loggedIn else { return AccountIdentity(isSignedIn: false) }
+            let email = json["email"]?.stringValue ?? json["account"]?["email"]?.stringValue
+            let accountID = json["accountUuid"]?.stringValue
+                ?? json["userId"]?.stringValue
+                ?? json["orgId"]?.stringValue
+                ?? email
+            return AccountIdentity(isSignedIn: true, identifier: accountID, email: email)
         }
+    }
+
+    private static func extractEmail(from text: String) -> String? {
+        let pattern = #"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}"#
+        guard let range = text.range(of: pattern, options: .regularExpression) else { return nil }
+        return String(text[range]).lowercased()
     }
 
     /// Codex needs a browser while its app server listens for a callback.

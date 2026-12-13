@@ -1,3 +1,4 @@
+import Foundation
 import RxAgentManagement
 import Testing
 
@@ -40,5 +41,26 @@ struct AgentInterfaceTests {
         #expect(calls == 1)
         future.openRemoteDesktop()
         #expect(calls == 2)
+    }
+
+    @Test func schedulesEnablesAppsAndLive2DPoseMapping() throws {
+        var called = false
+        var ops = AgentOperations()
+        ops.register(.apps) { called = true }
+        let cloud = CloudAgent(name: "A", avatar: avatar, capacities: ["schedules"], operations: ops)
+        #expect(cloud.supports(.apps))
+        cloud.perform(.apps)
+        #expect(called)
+
+        #expect(AvatarPose.waiting.live2DPose == "thinking")
+        #expect(AvatarPose.celebrating.live2DPose == "happy")
+        #expect(AvatarPose.failed.live2DPose == "surprised")
+        #expect(AvatarPose.idle.live2DPose == "idle")
+
+        let motion = Data("""
+        {"Version":3,"Meta":{"Duration":1.0},"Curves":[{"Target":"Parameter","Id":"ParamBreath","Segments":[0,0,0,1,1]}]}
+        """.utf8)
+        let rig = try Live2DPreview(layers: [:], motion: motion)
+        #expect(rig.duration == 1.0)
     }
 }

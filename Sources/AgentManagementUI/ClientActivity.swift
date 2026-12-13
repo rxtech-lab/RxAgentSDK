@@ -2,14 +2,22 @@
 import RxAgentClients
 import SwiftUI
 
-struct ClientTransfer: Sendable {
-    var title: String
-    var fraction: Double?
-    var bytes: Int64
-    var total: Int64?
-    var speed: Double?
+public struct ClientTransfer: Sendable, Equatable {
+    public var title: String
+    public var fraction: Double?
+    public var bytes: Int64
+    public var total: Int64?
+    public var speed: Double?
 
-    init(_ progress: AgentRuntimeInstaller.Progress) {
+    public init(title: String, fraction: Double? = nil, bytes: Int64 = 0, total: Int64? = nil, speed: Double? = nil) {
+        self.title = title
+        self.fraction = fraction
+        self.bytes = bytes
+        self.total = total
+        self.speed = speed
+    }
+
+    public init(_ progress: AgentRuntimeInstaller.Progress) {
         title = switch progress.phase {
         case .resolving: "Finding release…"
         case .downloading: "Downloading…"
@@ -22,7 +30,7 @@ struct ClientTransfer: Sendable {
         speed = progress.bytesPerSecond
     }
 
-    init(_ progress: ACPClientRegistry.Progress) {
+    public init(_ progress: ACPClientRegistry.Progress) {
         title = switch progress.phase {
         case .downloading: "Downloading…"
         case .extracting: "Extracting files…"
@@ -34,7 +42,7 @@ struct ClientTransfer: Sendable {
         speed = progress.bytesPerSecond
     }
 
-    init(_ progress: AntigravityProgress) {
+    public init(_ progress: AntigravityProgress) {
         title = progress.message ?? "Downloading Antigravity…"
         fraction = progress.fraction
         bytes = progress.downloadedBytes
@@ -42,7 +50,7 @@ struct ClientTransfer: Sendable {
         speed = progress.bytesPerSecond
     }
 
-    var details: String {
+    public var details: String {
         func size(_ value: Int64) -> String { ByteCountFormatter.string(fromByteCount: value, countStyle: .file) }
         var parts: [String] = []
         if bytes > 0 { parts.append(size(bytes) + (total.map { " of " + size($0) } ?? "")) }
