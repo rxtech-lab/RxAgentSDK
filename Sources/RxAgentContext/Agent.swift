@@ -58,7 +58,8 @@ public final class Agent {
     public var planMode: Bool
     public var model: String? {
         didSet {
-            guard model != oldValue, activeClient.provider == .acp else { return }
+            guard model != oldValue else { return }
+            fastMode = nil
             availableReasoningLevels = []
             Task { await refreshAvailableReasoningLevels() }
         }
@@ -70,6 +71,8 @@ public final class Agent {
     /// Reset when the active client changes: the levels are per-provider, and
     /// handing Codex an `xhigh` it has never heard of fails the turn.
     public var effort: String?
+    /// Nil leaves the provider's speed setting unchanged.
+    public var fastMode: Bool?
 
     /// When non-nil, the only tool names any client may call this thread.
     /// See ``AgentSendRequest/allowedTools``.
@@ -222,6 +225,7 @@ public final class Agent {
         model = nil
         activeClientID = clientID
         effort = nil
+        fastMode = nil
         // The new client's options can take time to discover.
         availableModels = []
         availableReasoningLevels = []
@@ -231,7 +235,9 @@ public final class Agent {
     public func refreshAvailableModels() async {
         let revision = clientRevision
         let clientID = activeClientID
-        let models = await activeClient.availableModels()
+        let directory = workingDirectory
+        let models = await activeClient.availableModels(workingDirectory: directory)
+        guard directory == workingDirectory else { return }
         // The user may have switched clients while this one was answering.
         guard clientID == activeClientID, revision == clientRevision else { return }
         availableModels = models
@@ -322,7 +328,7 @@ public final class Agent {
 
     /// Delivers a queued turn now instead of after the running turn finishes.
     ///
-    /// Clients that can steer (Claude Code, Codex) get it as extra input to the
+    /// Clients that can steer (Claude Code, Codex, compatible ACP adapters) get it as extra input to the
     /// turn in progress, so the agent keeps its work and simply reads the new
     /// message. Clients that can't are interrupted and the message starts as a
     /// fresh turn; the rest of the queue survives either way.
@@ -512,6 +518,7 @@ public final class Agent {
             workingDirectory: workingDirectory,
             model: model,
             effort: effort,
+            fastMode: fastMode,
             permissionMode: permissionMode,
             planMode: planMode,
             contextText: renderContextText(for: client),

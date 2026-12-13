@@ -184,6 +184,11 @@ public enum AgentEvent: Sendable {
     case modelsDiscovered([AgentModelOption])
     case permissionRequested(PermissionRequest)
     case backgroundTask(BackgroundTaskEvent)
+    /// The agent took a user message into the running turn. Emitted once for
+    /// the turn's own prompt and once more for every steer, in the order they
+    /// were written, so a host can tell when a steer has actually been read.
+    /// Only clients that can confirm delivery (Claude Code) emit it.
+    case userInputAccepted(text: String)
 
     // Terminal
     case turnEnded(TurnResult)

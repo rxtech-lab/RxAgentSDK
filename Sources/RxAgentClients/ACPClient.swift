@@ -151,6 +151,25 @@ public struct ACPClient: AgentClient {
 
     // MARK: - Availability
 
+    public func availableModels() async -> [AgentModelOption] {
+        await availableModels(workingDirectory: URL(filePath: FileManager.default.currentDirectoryPath))
+    }
+
+    public func availableModels(workingDirectory: URL) async -> [AgentModelOption] {
+        guard await isAvailable() else { return [] }
+        let request = AgentSendRequest(threadID: AgentThreadID(), prompt: "", workingDirectory: workingDirectory,
+                                       permissions: DenyAllPermissions())
+        return await withTaskGroup(of: [AgentModelOption].self) { group in
+            group.addTask { await runtime.probeModels(for: request, client: self) }
+            group.addTask {
+                try? await Task.sleep(for: .seconds(30))
+                return []
+            }
+            defer { group.cancelAll() }
+            return await group.next() ?? []
+        }
+    }
+
     public func availableReasoningLevels() async -> [AgentReasoningOption] {
         await availableReasoningLevels(
             model: nil, workingDirectory: URL(filePath: FileManager.default.currentDirectoryPath)
@@ -269,13 +288,8 @@ public struct ACPClient: AgentClient {
                 model: request.model
             )))
 
-            let result = try await session.connection.request("session/prompt", params: .object([
-                "sessionId": .string(session.agentSessionID),
-                "prompt": .array([.object([
-                    "type": .string("text"),
-                    "text": .string(composePrompt(request, isNewSession: session.isNew)),
-                ])]),
-            ]))
+            let result = try await runtime.prompt(request, session: session,
+                text: composePrompt(request, isNewSession: session.isNew))
 
             await session.decoder.finishTurn(
                 sessionID: session.agentSessionID,
@@ -303,6 +317,17 @@ public struct ACPClient: AgentClient {
     }
 
     // MARK: - Lifecycle
+
+    public func canSteer(turn: UUID) async -> Bool { await runtime.canSteer(turn) }
+
+    public func steerOutcome(turn: UUID, prompt: String, attachments: [AgentAttachment] = []) async -> ACPSteeringOutcome {
+        await runtime.steer(turn, text: prompt, attachments: attachments)
+    }
+
+    public func steer(turn: UUID, prompt: String, attachments: [AgentAttachment]) async -> Bool {
+        // Only a definite refusal is safe for the queue to retry.
+        await steerOutcome(turn: turn, prompt: prompt, attachments: attachments) != .declined
+    }
 
     public func cancel(turn: UUID) async {
         await runtime.cancel(turnID: turn)

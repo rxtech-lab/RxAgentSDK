@@ -95,6 +95,10 @@ public enum AgentCapability: String, Sendable, Hashable, CaseIterable, Codable {
     case skills
     case modelSelection
     case thinking
+    /// Extra user input can be delivered to a turn that is still running
+    /// (``AgentClient/steer(turn:prompt:attachments:)``) instead of waiting for
+    /// it to finish or interrupting it.
+    case steering
 }
 
 public typealias AgentCapabilities = Set<AgentCapability>
@@ -103,11 +107,12 @@ public extension AgentCapabilities {
     static let claudeCodeDefaults: AgentCapabilities = [
         .askUserQuestion, .todos, .planMode, .fileEdit, .usageReporting,
         .attachments, .hooks, .mcpServers, .skills, .modelSelection, .thinking,
+        .steering,
     ]
 
     static let codexDefaults: AgentCapabilities = [
         .todos, .planMode, .fileEdit, .usageReporting, .attachments,
-        .mcpServers, .modelSelection, .thinking,
+        .mcpServers, .modelSelection, .thinking, .steering,
     ]
 
     static let acpDefaults: AgentCapabilities = [
@@ -139,7 +144,15 @@ public struct AgentModelOption: Sendable, Hashable, Identifiable, Codable {
     public let displayName: String
     public let modelDescription: String?
 
-    public init(id: String, displayName: String, modelDescription: String? = nil) {
+    /// Nil means unknown. An empty list explicitly disables reasoning controls.
+    public let reasoningLevels: [AgentReasoningOption]?
+    /// Nil when Fast mode is unavailable, otherwise the provider's default.
+    public let fastModeDefault: Bool?
+
+    public init(id: String, displayName: String, modelDescription: String? = nil,
+                reasoningLevels: [AgentReasoningOption]? = nil, fastModeDefault: Bool? = nil) {
+        self.reasoningLevels = reasoningLevels
+        self.fastModeDefault = fastModeDefault
         self.id = id
         self.displayName = displayName
         self.modelDescription = modelDescription

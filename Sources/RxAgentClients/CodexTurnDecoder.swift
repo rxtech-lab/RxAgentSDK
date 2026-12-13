@@ -20,6 +20,10 @@ actor CodexTurnDecoder {
     private let clientID: AgentClientID
 
     private var threadID: String?
+    /// Codex's own id for the running turn. `turn/steer` names it as a
+    /// precondition, so a steer racing the turn's end is rejected rather than
+    /// applied to whatever turn comes next.
+    private var nativeTurnID: String?
     private var messageOpen = false
     private var textBlockOpen = false
     private var thinkingBlockOpen = false
@@ -61,10 +65,31 @@ actor CodexTurnDecoder {
 
     func recordThreadID(_ id: String) { threadID = id }
 
+    /// Records the turn id from `turn/start`'s result. The `turn/started`
+    /// notification carries the same id and may arrive first.
+    func recordNativeTurnID(_ id: String?) {
+        guard let id, nativeTurnID == nil else { return }
+        nativeTurnID = id
+    }
+
+    /// Where a steer should go, or `nil` once the turn has ended or before
+    /// Codex has reported the turn's id.
+    func steerTarget() -> (threadID: String, turnID: String)? {
+        guard !turnHasEnded, let threadID, let nativeTurnID else { return nil }
+        return (threadID, nativeTurnID)
+    }
+
+    static func nativeTurnID(from params: JSONValue) -> String? {
+        params["turn"]?["id"]?.stringValue ?? params["turnId"]?.stringValue
+    }
+
     // MARK: - Notifications
 
     func handleNotification(method: String, params: JSONValue) {
         switch method {
+        case "turn/started":
+            recordNativeTurnID(Self.nativeTurnID(from: params))
+
         case "item/agentMessage/delta", "item/agent_message/delta":
             guard let text = Self.firstString(params, ["delta", "text", "content"]) else { return }
             openTextBlock()

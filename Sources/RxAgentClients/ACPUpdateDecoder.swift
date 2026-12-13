@@ -13,6 +13,7 @@ actor ACPUpdateDecoder {
     private let clientID: AgentClientID
 
     private var continuation: AsyncStream<AgentEvent>.Continuation?
+    private(set) var pendingPermissions = 0
     private var permissions: (any PermissionResolving)?
     private var permissionMode: PermissionMode = .default
     private var threadID: AgentThreadID?
@@ -189,6 +190,8 @@ actor ACPUpdateDecoder {
         case "fs/write_text_file":
             return writeTextFile(params)
         case "session/request_permission":
+            pendingPermissions += 1
+            defer { pendingPermissions -= 1 }
             return await requestPermission(params)
         default:
             return .failure(.methodNotFound)

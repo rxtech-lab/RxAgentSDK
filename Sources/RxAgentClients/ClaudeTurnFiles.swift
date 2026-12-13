@@ -66,7 +66,13 @@ struct ClaudeTurnFiles {
             mode: effectivePermissionMode,
             threadID: request.threadID
         )
-        try settings.write(to: URL(filePath: hookSettingsPath), atomically: true, encoding: .utf8)
+        var merged = settings
+        if let fast = request.fastMode {
+            var fields = try JSONDecoder().decode([String: JSONValue].self, from: Data(settings.utf8))
+            fields["fastMode"] = .bool(fast)
+            merged = JSONValue.object(fields).jsonString
+        }
+        try merged.write(to: URL(filePath: hookSettingsPath), atomically: true, encoding: .utf8)
     }
 
     func cleanUp() {
