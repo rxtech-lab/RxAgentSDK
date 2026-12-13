@@ -143,7 +143,7 @@ public struct TranscriptReducer: Sendable {
             contextWindow = info
             return []
 
-        case .rateLimit, .modelsDiscovered, .permissionRequested, .diagnostic:
+        case .rateLimit, .modelsDiscovered, .permissionRequested, .diagnostic, .userInputAccepted:
             return []
 
         case .backgroundTask(let task):

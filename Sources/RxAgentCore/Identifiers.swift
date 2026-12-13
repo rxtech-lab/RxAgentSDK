@@ -95,6 +95,10 @@ public enum AgentCapability: String, Sendable, Hashable, CaseIterable, Codable {
     case skills
     case modelSelection
     case thinking
+    /// Extra user input can be delivered to a turn that is still running
+    /// (``AgentClient/steer(turn:prompt:attachments:)``) instead of waiting for
+    /// it to finish or interrupting it.
+    case steering
 }
 
 public typealias AgentCapabilities = Set<AgentCapability>
@@ -103,11 +107,12 @@ public extension AgentCapabilities {
     static let claudeCodeDefaults: AgentCapabilities = [
         .askUserQuestion, .todos, .planMode, .fileEdit, .usageReporting,
         .attachments, .hooks, .mcpServers, .skills, .modelSelection, .thinking,
+        .steering,
     ]
 
     static let codexDefaults: AgentCapabilities = [
         .todos, .planMode, .fileEdit, .usageReporting, .attachments,
-        .mcpServers, .modelSelection, .thinking,
+        .mcpServers, .modelSelection, .thinking, .steering,
     ]
 
     static let acpDefaults: AgentCapabilities = [

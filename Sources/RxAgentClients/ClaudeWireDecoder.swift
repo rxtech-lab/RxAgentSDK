@@ -150,7 +150,7 @@ struct ClaudeWireDecoder: Sendable {
         // the client whether a steer is still waiting to be read.
         if frame["isReplay"]?.boolValue == true {
             replayedUserMessages += 1
-            return []
+            return [.userInputAccepted(text: Self.replayText(frame["message"]?["content"]))]
         }
         let content = frame["message"]?["content"]
         guard let blocks = content?.arrayValue else { return [] }
@@ -165,6 +165,16 @@ struct ClaudeWireDecoder: Sendable {
             ))
         }
         return events
+    }
+
+    /// The text of an echoed user message. Images and other blocks carry no
+    /// text and are skipped.
+    static func replayText(_ content: JSONValue?) -> String {
+        guard let content else { return "" }
+        if let text = content.stringValue { return text }
+        return (content.arrayValue ?? []).compactMap { block in
+            block["type"]?.stringValue == "text" ? block["text"]?.stringValue : nil
+        }.joined(separator: "\n\n")
     }
 
     /// A tool result's `content` is either a plain string or an array of typed

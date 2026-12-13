@@ -163,8 +163,10 @@ public struct CodexClient: AgentClient {
             agentThreadID: request.threadID,
             clientID: id
         )
+        let connection = JSONRPCConnection(process: process)
 
-        guard await runtime.register(turnID: request.turnID, process: process, decoder: decoder),
+        guard await runtime.register(turnID: request.turnID, process: process,
+                                     connection: connection, decoder: decoder),
               !Task.isCancelled
         else {
             await process.terminate()
@@ -173,7 +175,6 @@ public struct CodexClient: AgentClient {
         }
         defer { Task { await runtime.remove(turnID: request.turnID) } }
 
-        let connection = JSONRPCConnection(process: process)
         await connection.start(
             onRequest: { method, params in
                 await decoder.handleServerRequest(method: method, params: params)
@@ -260,7 +261,8 @@ public struct CodexClient: AgentClient {
             // `turn/start` returns as soon as the turn is *accepted* — its
             // result carries `status: inProgress`. The turn's content and its
             // completion both arrive later as notifications.
-            _ = try await connection.request("turn/start", params: turnParams(request, threadID: threadID))
+            let started = try await connection.request("turn/start", params: turnParams(request, threadID: threadID))
+            await decoder.recordNativeTurnID(CodexTurnDecoder.nativeTurnID(from: started))
 
             // If the child dies mid-turn no completion notification will ever
             // arrive, so a watcher unblocks the wait on process exit.
@@ -409,20 +411,7 @@ public struct CodexClient: AgentClient {
         var params: [String: JSONValue] = [
             "threadId": .string(threadID),
             "cwd": .string(request.workingDirectory.path),
-            "input": .array([.object([
-                "type": .string("text"),
-                "text": .string(request.prompt),
-            ])] + request.attachments.map { attachment in
-                switch attachment.kind {
-                case .image(let data, let mimeType):
-                    .object(["type": .string("image"),
-                             "url": .string("data:\(mimeType);base64,\(data.base64EncodedString())")])
-                case .file(let url):
-                    .object(["type": .string("text"), "text": .string("Attached file: \(url.path)")])
-                case .text(let text):
-                    .object(["type": .string("text"), "text": .string(text)])
-                }
-            }),
+            "input": Self.turnInput(prompt: request.prompt, attachments: request.attachments),
             "approvalPolicy": .string(effectiveApprovalPolicy(request).rawValue),
             "sandboxPolicy": sandboxPolicy(request),
             "approvalsReviewer": .string(effectiveApprovalsReviewer(request)),
@@ -433,6 +422,24 @@ public struct CodexClient: AgentClient {
 
     private static func isPlanMode(_ request: AgentSendRequest) -> Bool {
         request.planMode || request.permissionMode == .plan
+    }
+
+    /// User input in the shape `turn/start` and `turn/steer` both take.
+    static func turnInput(prompt: String, attachments: [AgentAttachment]) -> JSONValue {
+        .array([.object([
+            "type": .string("text"),
+            "text": .string(prompt),
+        ])] + attachments.map { attachment in
+            switch attachment.kind {
+            case .image(let data, let mimeType):
+                .object(["type": .string("image"),
+                         "url": .string("data:\(mimeType);base64,\(data.base64EncodedString())")])
+            case .file(let url):
+                .object(["type": .string("text"), "text": .string("Attached file: \(url.path)")])
+            case .text(let text):
+                .object(["type": .string("text"), "text": .string(text)])
+            }
+        })
     }
 
     private func effectiveApprovalPolicy(_ request: AgentSendRequest) -> CodexApprovalPolicy {
@@ -499,33 +506,75 @@ public struct CodexClient: AgentClient {
         await runtime.updatePermissionMode(turnID: turn, mode: mode)
     }
 
+    /// Delivers extra input to the running turn with the app server's
+    /// `turn/steer`.
+    ///
+    /// The thread keeps its context and the agent folds the instruction into
+    /// the work in flight. `expectedTurnId` is a server-checked precondition,
+    /// so a steer that races the end of the turn is rejected rather than
+    /// misapplied. Returns `true` only once the server confirms the same turn
+    /// took it.
+    public func steer(turn: UUID, prompt: String, attachments: [AgentAttachment]) async -> Bool {
+        guard let live = await runtime.live(turnID: turn),
+              let target = await live.decoder.steerTarget()
+        else { return false }
+        let params: JSONValue = .object([
+            "threadId": .string(target.threadID),
+            "expectedTurnId": .string(target.turnID),
+            "input": Self.turnInput(prompt: prompt, attachments: attachments),
+        ])
+        guard let result = try? await live.connection.request("turn/steer", params: params) else {
+            return false
+        }
+        let accepted = result["turnId"]?.stringValue ?? CodexTurnDecoder.nativeTurnID(from: result)
+        return accepted == nil || accepted == target.turnID
+    }
+
     public func endSession(thread: AgentThreadID) async {}
 }
 
 actor CodexRuntime {
+    /// What a steer needs to reach a running turn.
+    struct LiveTurn: Sendable {
+        let connection: JSONRPCConnection
+        let decoder: CodexTurnDecoder
+    }
+
     private var processes: [UUID: ManagedProcess] = [:]
     private var decoders: [UUID: CodexTurnDecoder] = [:]
+    private var liveTurns: [UUID: LiveTurn] = [:]
     /// Turns stopped before their child registered. Without these a cancel
     /// that arrives during launch finds nothing to signal and is simply lost.
     private var cancelled: Set<UUID> = []
-
-    /// Returns false when the turn was already cancelled; the caller must then
-    /// tear the process down itself.
-    func register(turnID: UUID, process: ManagedProcess, decoder: CodexTurnDecoder? = nil) -> Bool {
-        if cancelled.remove(turnID) != nil { return false }
-        processes[turnID] = process
-        if let decoder { decoders[turnID] = decoder }
-        return true
-    }
 
     func updatePermissionMode(turnID: UUID, mode: PermissionMode) async {
         guard let decoder = decoders[turnID] else { return }
         await decoder.updatePermissionMode(mode)
     }
 
+    /// Returns false when the turn was already cancelled; the caller must then
+    /// tear the process down itself.
+    func register(
+        turnID: UUID, process: ManagedProcess,
+        connection: JSONRPCConnection? = nil, decoder: CodexTurnDecoder? = nil
+    ) -> Bool {
+        if cancelled.remove(turnID) != nil { return false }
+        processes[turnID] = process
+        if let decoder { decoders[turnID] = decoder }
+        if let connection, let decoder {
+            liveTurns[turnID] = LiveTurn(connection: connection, decoder: decoder)
+        }
+        return true
+    }
+
+    func live(turnID: UUID) -> LiveTurn? {
+        processes[turnID] == nil ? nil : liveTurns[turnID]
+    }
+
     func remove(turnID: UUID) {
         processes.removeValue(forKey: turnID)
         decoders.removeValue(forKey: turnID)
+        liveTurns.removeValue(forKey: turnID)
         cancelled.remove(turnID)
     }
 

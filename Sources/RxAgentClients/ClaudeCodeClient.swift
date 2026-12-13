@@ -173,13 +173,10 @@ public struct ClaudeCodeClient: AgentClient {
         // The prompt is *not* an argument. With `--input-format stream-json` it
         // goes over stdin as a JSON user message, so stdin has to stay open.
         do {
-            try process.write(jsonLine: [
-                "type": "user",
-                "message": [
-                    "role": "user",
-                    "content": userMessageContent(request),
-                ],
-            ])
+            try await runtime.write(
+                turnID: request.turnID,
+                userMessage: Self.userFrame(content: userMessageContent(request))
+            )
         } catch {
             continuation.yield(.failed(.processExited(
                 code: -1,
@@ -205,8 +202,14 @@ public struct ClaudeCodeClient: AgentClient {
                 }
                 if case .turnEnded(let result) = event, !result.isBackgroundFollowUp {
                     sawResult = true
-                    // Closing stdin lets the CLI flush and exit cleanly.
-                    process.closeStdin()
+                    // Closing stdin lets the CLI flush and exit cleanly — unless
+                    // a steer is still waiting to be read. The CLI runs that one
+                    // as a follow-up turn after this result, so stdin stays open
+                    // until the follow-up's own result arrives.
+                    await runtime.closeStdinIfIdle(
+                        turnID: request.turnID,
+                        replayedUserMessages: decoder.replayedUserMessages
+                    )
                 }
                 continuation.yield(event)
             }
@@ -232,9 +235,9 @@ public struct ClaudeCodeClient: AgentClient {
 
     /// Claude takes context through `--append-system-prompt`, so the prompt
     /// itself stays clean.
-    private func composePrompt(_ request: AgentSendRequest) -> String {
-        var prompt = request.prompt
-        let files = request.attachments.compactMap { attachment -> String? in
+    private static func composePrompt(_ prompt: String, attachments: [AgentAttachment]) -> String {
+        var prompt = prompt
+        let files = attachments.compactMap { attachment -> String? in
             guard case .file(let url) = attachment.kind else { return nil }
             return url.path
         }
@@ -245,8 +248,12 @@ public struct ClaudeCodeClient: AgentClient {
     }
 
     func userMessageContent(_ request: AgentSendRequest) -> [[String: Any]] {
-        var content: [[String: Any]] = [["type": "text", "text": composePrompt(request)]]
-        for attachment in request.attachments {
+        Self.userMessageContent(prompt: request.prompt, attachments: request.attachments)
+    }
+
+    static func userMessageContent(prompt: String, attachments: [AgentAttachment]) -> [[String: Any]] {
+        var content: [[String: Any]] = [["type": "text", "text": composePrompt(prompt, attachments: attachments)]]
+        for attachment in attachments {
             switch attachment.kind {
             case .image(let data, let mimeType):
                 content.append(["type": "image", "source": [
@@ -262,6 +269,11 @@ public struct ClaudeCodeClient: AgentClient {
         return content
     }
 
+    /// One NDJSON `user` frame, the shape both the prompt and every steer use.
+    static func userFrame(content: [[String: Any]]) -> [String: Any] {
+        ["type": "user", "message": ["role": "user", "content": content]]
+    }
+
     func buildArguments(request: AgentSendRequest, files: ClaudeTurnFiles) -> [String] {
         var arguments = [
             "-p",
@@ -269,6 +281,9 @@ public struct ClaudeCodeClient: AgentClient {
             "--output-format", "stream-json",
             "--verbose",
             "--include-partial-messages",
+            // Echoes each stdin user frame once the CLI takes it, which is how
+            // the client knows a steer was read (``AgentEvent/userInputAccepted``).
+            "--replay-user-messages",
         ]
 
         let effectiveMode: PermissionMode = request.planMode ? .plan : request.permissionMode
@@ -366,6 +381,18 @@ public struct ClaudeCodeClient: AgentClient {
         await ApprovalServer.shared.updateMode(runToken: runToken, mode: mode)
     }
 
+    /// Writes another `user` frame to the running turn's stdin.
+    ///
+    /// `--input-format stream-json` keeps stdin open for exactly this: the CLI
+    /// folds the message in at its next agent-loop boundary, or — when it
+    /// arrives after the last tool call — runs it as a follow-up turn right
+    /// after the current `result`. Returns `false` once stdin is closed, which
+    /// is how a turn that already finished is told apart from a running one.
+    public func steer(turn: UUID, prompt: String, attachments: [AgentAttachment]) async -> Bool {
+        let content = Self.userMessageContent(prompt: prompt, attachments: attachments)
+        return await runtime.steer(turnID: turn, userMessage: Self.userFrame(content: content))
+    }
+
     public func endSession(thread: AgentThreadID) async {
         // Claude holds no cross-turn process; each turn is its own child.
     }
@@ -376,6 +403,10 @@ public struct ClaudeCodeClient: AgentClient {
 actor ClaudeRuntime {
     private var processes: [UUID: ManagedProcess] = [:]
     private var runTokens: [UUID: String] = [:]
+    /// User frames written to each turn's stdin: the prompt plus every steer.
+    private var writtenUserMessages: [UUID: Int] = [:]
+    /// Turns whose stdin is closed; a steer to one of these is declined.
+    private var closedStdin: Set<UUID> = []
     /// Turns stopped before their child registered. Without these a cancel
     /// that arrives during launch finds nothing to signal and is simply lost.
     private var cancelled: Set<UUID> = []
@@ -397,6 +428,47 @@ actor ClaudeRuntime {
         processes.removeValue(forKey: turnID)
         runTokens.removeValue(forKey: turnID)
         cancelled.remove(turnID)
+        writtenUserMessages.removeValue(forKey: turnID)
+        closedStdin.remove(turnID)
+    }
+
+    /// Writes the turn's prompt. Throws when the CLI already died.
+    func write(turnID: UUID, userMessage: [String: Any]) throws {
+        guard let process = processes[turnID], !closedStdin.contains(turnID) else {
+            throw AgentError.protocolViolation("stdin is closed")
+        }
+        try process.write(jsonLine: userMessage)
+        writtenUserMessages[turnID, default: 0] += 1
+    }
+
+    /// Writes a steer if the turn is still reading stdin.
+    ///
+    /// Actor isolation is what makes this safe against the turn ending: the
+    /// close in ``closeStdinIfIdle(turnID:replayedUserMessages:)`` and this
+    /// write can't interleave, so a steer either lands before stdin closes
+    /// (and is answered) or is declined.
+    func steer(turnID: UUID, userMessage: [String: Any]) -> Bool {
+        guard (writtenUserMessages[turnID] ?? 0) > 0 else { return false }
+        do {
+            try write(turnID: turnID, userMessage: userMessage)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    /// Closes stdin at the end of a foreground turn unless a steer is still
+    /// unread.
+    ///
+    /// A CLI that never echoes input (no `--replay-user-messages` support)
+    /// reports zero replays; it is treated as caught up so the turn can't hang
+    /// waiting for an echo that will never come.
+    func closeStdinIfIdle(turnID: UUID, replayedUserMessages: Int) {
+        guard let process = processes[turnID], !closedStdin.contains(turnID) else { return }
+        let written = writtenUserMessages[turnID] ?? 0
+        if replayedUserMessages > 0, replayedUserMessages < written { return }
+        closedStdin.insert(turnID)
+        process.closeStdin()
     }
 
     /// Interrupts the turn's child and waits for it to actually exit, so a
