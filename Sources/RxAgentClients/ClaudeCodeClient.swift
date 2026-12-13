@@ -160,7 +160,7 @@ public struct ClaudeCodeClient: AgentClient {
 
         // A stop that landed while the child was launching found nothing to
         // signal; honour it here, before the prompt is ever written.
-        guard await runtime.register(turnID: request.turnID, process: process),
+        guard await runtime.register(turnID: request.turnID, process: process, runToken: session.runToken),
               !Task.isCancelled
         else {
             await runtime.remove(turnID: request.turnID)
@@ -197,6 +197,12 @@ public struct ClaudeCodeClient: AgentClient {
         for await line in process.stdoutLines() {
             if Task.isCancelled { break }
             for event in decoder.decode(line: line) {
+                if case .sessionStarted(let started) = event {
+                    await ApprovalServer.shared.recordReportedMode(
+                        runToken: session.runToken,
+                        mode: started.permissionMode
+                    )
+                }
                 if case .turnEnded(let result) = event, !result.isBackgroundFollowUp {
                     sawResult = true
                     // Closing stdin lets the CLI flush and exit cleanly.
@@ -265,11 +271,12 @@ public struct ClaudeCodeClient: AgentClient {
             "--include-partial-messages",
         ]
 
-        if request.permissionMode != .default {
-            arguments += ["--permission-mode", request.permissionMode.rawValue]
+        let effectiveMode: PermissionMode = request.planMode ? .plan : request.permissionMode
+        if effectiveMode != .default {
+            arguments += ["--permission-mode", effectiveMode.rawValue]
         }
 
-        if !request.permissionMode.skipsHookPipeline {
+        if !effectiveMode.skipsHookPipeline {
             let allowed = Self.allowedToolArgument(for: request, preapproved: preapprovedTools)
             if !allowed.isEmpty {
                 arguments += ["--allowedTools", allowed.joined(separator: ",")]
@@ -354,6 +361,11 @@ public struct ClaudeCodeClient: AgentClient {
         await runtime.cancel(turnID: turn)
     }
 
+    public func updatePermissionMode(turn: UUID, mode: PermissionMode) async {
+        guard let runToken = await runtime.runToken(for: turn) else { return }
+        await ApprovalServer.shared.updateMode(runToken: runToken, mode: mode)
+    }
+
     public func endSession(thread: AgentThreadID) async {
         // Claude holds no cross-turn process; each turn is its own child.
     }
@@ -363,26 +375,34 @@ public struct ClaudeCodeClient: AgentClient {
 /// conformers stay value types.
 actor ClaudeRuntime {
     private var processes: [UUID: ManagedProcess] = [:]
+    private var runTokens: [UUID: String] = [:]
     /// Turns stopped before their child registered. Without these a cancel
     /// that arrives during launch finds nothing to signal and is simply lost.
     private var cancelled: Set<UUID> = []
 
     /// Returns false when the turn was already cancelled; the caller must then
     /// tear the process down itself.
-    func register(turnID: UUID, process: ManagedProcess) -> Bool {
+    func register(turnID: UUID, process: ManagedProcess, runToken: String = "") -> Bool {
         if cancelled.remove(turnID) != nil { return false }
         processes[turnID] = process
+        if !runToken.isEmpty { runTokens[turnID] = runToken }
         return true
+    }
+
+    func runToken(for turnID: UUID) -> String? {
+        runTokens[turnID]
     }
 
     func remove(turnID: UUID) {
         processes.removeValue(forKey: turnID)
+        runTokens.removeValue(forKey: turnID)
         cancelled.remove(turnID)
     }
 
     /// Interrupts the turn's child and waits for it to actually exit, so a
     /// following `--resume` never shares the session with a dying process.
     func cancel(turnID: UUID) async {
+        runTokens.removeValue(forKey: turnID)
         guard let process = processes.removeValue(forKey: turnID) else {
             cancelled.insert(turnID)
             return

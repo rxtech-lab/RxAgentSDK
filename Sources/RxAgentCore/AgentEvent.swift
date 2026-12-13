@@ -24,11 +24,21 @@ public struct SessionStarted: Sendable, Hashable {
     public let model: String?
     /// Tool names the agent reported at handshake, when it reports any.
     public let advertisedTools: [String]
+    /// The permission mode the agent process actually started in, when reported
+    /// (for example Claude Code's `system/init` `permissionMode` field, which
+    /// distinguishes native `auto` mode from a fallback to `default`).
+    public let permissionMode: PermissionMode?
 
-    public init(nativeSessionID: String, model: String? = nil, advertisedTools: [String] = []) {
+    public init(
+        nativeSessionID: String,
+        model: String? = nil,
+        advertisedTools: [String] = [],
+        permissionMode: PermissionMode? = nil
+    ) {
         self.nativeSessionID = nativeSessionID
         self.model = model
         self.advertisedTools = advertisedTools
+        self.permissionMode = permissionMode
     }
 }
 

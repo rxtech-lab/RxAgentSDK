@@ -39,8 +39,10 @@ actor ACPRuntime {
         var modelSelection: ACPModelSelection?
         let defaultModel: String?
         var activeModel: String?
+        var modeSelection: ACPModeSelection?
         var reasoning: ACPReasoningSelection?
         var reasoningDefaults: [String: String] = [:]
+        let clientDisplayName: String
     }
 
     private var entries: [AgentThreadID: Entry] = [:]
@@ -54,7 +56,8 @@ actor ACPRuntime {
     func session(
         for request: AgentSendRequest,
         client: ACPClient,
-        continuation: AsyncStream<AgentEvent>.Continuation
+        continuation: AsyncStream<AgentEvent>.Continuation,
+        applyMode: Bool = true
     ) async throws -> ACPSession {
         if cancelledTurns.remove(request.turnID) != nil || Task.isCancelled {
             throw CancellationError()
@@ -68,6 +71,7 @@ actor ACPRuntime {
             authMethodID: client.authenticationMethodID,
             environment: client.environmentOverrides
         )
+        let effectiveMode: PermissionMode = request.planMode ? .plan : request.permissionMode
 
         // Reuse the pooled process only when it's still alive AND belongs to
         // the same account scope, client configuration, and working directory.
@@ -77,8 +81,17 @@ actor ACPRuntime {
             if matchesContext, matchesResume, await existing.process.isRunning {
                 if let update = await existing.decoder.takeConfigUpdate() {
                     existing.reasoning = ACPReasoningSelection.parse(update)
+                    if let updatedMode = ACPModeSelection.parse(update) {
+                        existing.modeSelection = updatedMode
+                    }
+                }
+                if let modeID = await existing.decoder.takeModeUpdate() {
+                    existing.modeSelection?.currentModeId = modeID
                 }
                 try await applyModel(request.model, to: &existing)
+                if applyMode {
+                    try await applyPermissionMode(effectiveMode, to: &existing, forceReapply: false)
+                }
                 await applyReasoning(request.effort, to: &existing)
                 if cancelledTurns.remove(request.turnID) != nil || Task.isCancelled {
                     throw CancellationError()
@@ -224,9 +237,14 @@ actor ACPRuntime {
                 modelSelection: selection,
                 defaultModel: selection?.currentModel,
                 activeModel: selection?.currentModel ?? (client.modelEnvVar == nil ? nil : request.model),
-                reasoning: ACPReasoningSelection.parse(newResult)
+                modeSelection: ACPModeSelection.parse(newResult),
+                reasoning: ACPReasoningSelection.parse(newResult),
+                clientDisplayName: client.displayName
             )
             try await applyModel(request.model, to: &entry)
+            if applyMode {
+                try await applyPermissionMode(effectiveMode, to: &entry, forceReapply: loadedExisting)
+            }
             await applyReasoning(request.effort, to: &entry)
             if cancelledTurns.remove(request.turnID) != nil || Task.isCancelled {
                 throw CancellationError()
@@ -278,9 +296,93 @@ actor ACPRuntime {
         let update = await entry.decoder.takeConfigUpdate()
         if result["configOptions"]?.arrayValue != nil {
             entry.reasoning = ACPReasoningSelection.parse(result)
+            if let updatedMode = ACPModeSelection.parse(result) {
+                entry.modeSelection = updatedMode
+            }
         } else if let update {
             entry.reasoning = ACPReasoningSelection.parse(update)
+            if let updatedMode = ACPModeSelection.parse(update) {
+                entry.modeSelection = updatedMode
+            }
         }
+    }
+
+    private func applyPermissionMode(
+        _ requested: PermissionMode,
+        to entry: inout Entry,
+        forceReapply: Bool
+    ) async throws {
+        guard let selector = entry.modeSelection,
+              let target = selector.targetModeId(for: requested)
+        else { return }
+
+        if !forceReapply, selector.currentModeId == target { return }
+
+        let previousModeId = selector.currentModeId
+        let method: String
+        var params: [String: JSONValue] = ["sessionId": .string(entry.agentSessionID)]
+        switch selector.transport {
+        case .sessionMode:
+            method = "session/set_mode"
+            params["modeId"] = .string(target)
+        case .configOption(let configID):
+            method = "session/set_config_option"
+            params["configId"] = .string(configID)
+            params["value"] = .string(target)
+        }
+
+        do {
+            let result = try await entry.connection.request(method, params: .object(params))
+            if result["configOptions"]?.arrayValue != nil {
+                entry.reasoning = ACPReasoningSelection.parse(result)
+            }
+            let updatedSelector = ACPModeSelection.parse(result)
+            let reportedId = updatedSelector?.currentModeId
+                ?? result["currentModeId"]?.stringValue
+                ?? result["modeId"]?.stringValue
+            if let reportedId, reportedId != target {
+                if let updatedSelector {
+                    entry.modeSelection = updatedSelector
+                } else {
+                    entry.modeSelection?.currentModeId = reportedId
+                }
+                if requested == .default {
+                    throw AgentError.agentReported(
+                        "\(entry.clientDisplayName) remained in \(reportedId) mode instead of switching to \(target)."
+                    )
+                }
+                return
+            }
+            if var updatedSelector {
+                if updatedSelector.currentModeId == nil { updatedSelector.currentModeId = target }
+                entry.modeSelection = updatedSelector
+            } else {
+                entry.modeSelection?.currentModeId = reportedId ?? target
+            }
+        } catch let error as AgentError {
+            throw error
+        } catch {
+            entry.modeSelection?.currentModeId = previousModeId
+            // Never silently run in a more permissive mode when the user asked
+            // for manual approval and the agent wasn't already on baseline.
+            if requested == .default, previousModeId != target {
+                throw AgentError.agentReported(
+                    "Could not confirm manual approval mode on \(entry.clientDisplayName): \(error)"
+                )
+            }
+        }
+    }
+
+    func updatePermissionMode(turnID: UUID, mode: PermissionMode) async {
+        guard let threadID = turnThreads[turnID] else { return }
+        await updatePermissionMode(threadID: threadID, mode: mode)
+    }
+
+    func updatePermissionMode(threadID: AgentThreadID, mode: PermissionMode) async {
+        guard var entry = entries[threadID] else { return }
+        await entry.decoder.updatePermissionMode(mode)
+        try? await applyPermissionMode(mode, to: &entry, forceReapply: false)
+        entries[threadID] = entry
     }
 
     func probeReasoning(for request: AgentSendRequest, client: ACPClient) async -> [AgentReasoningOption] {
@@ -290,7 +392,7 @@ actor ACPRuntime {
             turnThreads.removeValue(forKey: request.turnID)
         }
         do {
-            _ = try await session(for: request, client: client, continuation: continuation)
+            _ = try await session(for: request, client: client, continuation: continuation, applyMode: false)
             let options = entries[request.threadID]?.reasoning?.options ?? []
             await end(threadID: request.threadID)
             return options
@@ -426,6 +528,123 @@ struct ACPModelSelection: Sendable {
     private static func unique(_ options: [AgentModelOption]) -> [AgentModelOption] {
         var seen = Set<String>()
         return options.filter { seen.insert($0.id).inserted }
+    }
+}
+
+/// How an ACP agent exposes its native permission/session mode, discovered from
+/// `session/new` or `session/load`.
+///
+/// Newer ACP agents publish a `configOptions` entry with `category: "mode"`;
+/// older agents publish `modes: { currentModeId, availableModes }`.
+struct ACPModeSelection: Sendable, Equatable {
+    enum Transport: Sendable, Equatable {
+        /// `session/set_mode` with `modeId`.
+        case sessionMode
+        /// `session/set_config_option` with this `configId`.
+        case configOption(id: String)
+    }
+
+    let transport: Transport
+    /// The agent's own native auto mode, when advertised (e.g. Antigravity's
+    /// Auto, Claude-ACP's auto, Codex-ACP's auto).
+    let autoModeId: String?
+    let acceptEditsModeId: String?
+    let planModeId: String?
+    let bypassModeId: String?
+    /// The mode restored when approvals are handled interactively.
+    let baselineModeId: String?
+    var currentModeId: String?
+
+    var isAutoActive: Bool {
+        autoModeId != nil && currentModeId == autoModeId
+    }
+
+    func targetModeId(for mode: PermissionMode) -> String? {
+        switch mode {
+        case .auto:
+            autoModeId ?? baselineModeId
+        case .acceptEdits:
+            acceptEditsModeId ?? baselineModeId
+        case .plan:
+            planModeId ?? baselineModeId
+        case .bypassPermissions:
+            bypassModeId ?? baselineModeId
+        case .default:
+            baselineModeId
+        }
+    }
+
+    static func parse(_ result: JSONValue) -> Self? {
+        guard let object = result.objectValue else { return nil }
+        if let configOptions = object["configOptions"]?.arrayValue {
+            for option in configOptions {
+                guard let obj = option.objectValue,
+                      obj["category"]?.stringValue == "mode",
+                      obj["type"]?.stringValue == "select",
+                      let configID = obj["id"]?.stringValue,
+                      let values = obj["options"]?.arrayValue
+                else { continue }
+                let flattened = values.flatMap { entry -> [[String: JSONValue]] in
+                    guard let entryObj = entry.objectValue else { return [] }
+                    if let group = entryObj["options"]?.arrayValue {
+                        return group.compactMap(\.objectValue)
+                    }
+                    return [entryObj]
+                }
+                return makeSelector(
+                    transport: .configOption(id: configID),
+                    modes: flattened,
+                    idKey: "value",
+                    current: obj["currentValue"]?.stringValue
+                )
+            }
+        }
+        if let modes = object["modes"]?.objectValue,
+           let available = modes["availableModes"]?.arrayValue {
+            return makeSelector(
+                transport: .sessionMode,
+                modes: available.compactMap(\.objectValue),
+                idKey: "id",
+                current: modes["currentModeId"]?.stringValue
+            )
+        }
+        return nil
+    }
+
+    private static func makeSelector(
+        transport: Transport,
+        modes: [[String: JSONValue]],
+        idKey: String,
+        current: String?
+    ) -> Self {
+        func findMode(_ names: Set<String>) -> String? {
+            modes.first { mode in
+                [mode[idKey]?.stringValue, mode["name"]?.stringValue]
+                    .compactMap { $0?.lowercased() }
+                    .contains(where: names.contains)
+            }?[idKey]?.stringValue
+        }
+
+        let auto = findMode(["auto"])
+        let acceptEdits = findMode(["accept-edits", "acceptedits", "auto_edit", "auto-edit", "accept edits"])
+        let plan = findMode(["plan", "plan mode"])
+        let bypass = findMode(["bypasspermissions", "bypass", "full-access", "full access", "yolo"])
+        let ask = findMode(["default", "ask", "manual", "normal", "confirm"])
+        let baseline = ask ?? (
+            current == auto || current == bypass || current == acceptEdits || current == plan
+                ? findMode(["read-only", "read only"])
+                : current
+        )
+
+        return Self(
+            transport: transport,
+            autoModeId: auto,
+            acceptEditsModeId: acceptEdits,
+            planModeId: plan,
+            bypassModeId: bypass,
+            baselineModeId: baseline,
+            currentModeId: current
+        )
     }
 }
 #endif

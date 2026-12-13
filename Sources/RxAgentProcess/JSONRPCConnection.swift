@@ -36,6 +36,7 @@ public actor JSONRPCConnection {
     private var nextID = 1
     private var pending: [Int: CheckedContinuation<JSONValue, Error>] = [:]
     private var readerTask: Task<Void, Never>?
+    private var inboundRequestTasks: [UUID: Task<Void, Never>] = [:]
     private var isClosed = false
 
     private var requestHandler: RequestHandler?
@@ -126,8 +127,24 @@ public actor JSONRPCConnection {
 
         switch (method, id) {
         case (.some(let method), .some(let id)) where !id.isNull:
-            // Agent -> client request; must be answered.
-            await serve(method: method, id: id, params: message["params"] ?? .object([:]))
+            // Agent -> client request; serve concurrently so waiting on a
+            // human approval never blocks stdout reads (parallel requests,
+            // notifications, or cancellation responses).
+            let taskID = UUID()
+            let params = message["params"] ?? .object([:])
+            let handler = requestHandler
+            let process = self.process
+            let task = Task { [weak self] in
+                await Self.serve(
+                    method: method,
+                    id: id,
+                    params: params,
+                    requestHandler: handler,
+                    process: process
+                )
+                await self?.finishInboundRequest(id: taskID)
+            }
+            inboundRequestTasks[taskID] = task
 
         case (.some(let method), _):
             // Notification.
@@ -142,13 +159,24 @@ public actor JSONRPCConnection {
         }
     }
 
-    private func serve(method: String, id: JSONValue, params: JSONValue) async {
+    private func finishInboundRequest(id: UUID) {
+        inboundRequestTasks.removeValue(forKey: id)
+    }
+
+    private static func serve(
+        method: String,
+        id: JSONValue,
+        params: JSONValue,
+        requestHandler: RequestHandler?,
+        process: ManagedProcess
+    ) async {
         let outcome: Result<JSONValue, JSONRPCError>
         if let requestHandler {
             outcome = await requestHandler(method, params)
         } else {
             outcome = .failure(.methodNotFound)
         }
+        guard !Task.isCancelled else { return }
 
         var response: [String: JSONValue] = ["jsonrpc": .string("2.0"), "id": id]
         switch outcome {
@@ -192,6 +220,8 @@ public actor JSONRPCConnection {
         isClosed = true
         readerTask?.cancel()
         readerTask = nil
+        for task in inboundRequestTasks.values { task.cancel() }
+        inboundRequestTasks.removeAll()
         finishPendingWithDisconnect()
     }
 }

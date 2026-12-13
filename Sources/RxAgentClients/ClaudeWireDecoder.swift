@@ -14,6 +14,7 @@ import RxAgentCore
 struct ClaudeWireDecoder: Sendable {
     private var assembler = PartialBlockAssembler()
     private var capturedSessionID: String?
+    private var capturedPermissionMode: PermissionMode?
     /// Claude emits the full assistant message *again* as a non-partial frame
     /// after streaming it. Without this, every reply would render twice.
     private var isStreamingAssistant = false
@@ -21,6 +22,7 @@ struct ClaudeWireDecoder: Sendable {
     init() {}
 
     var sessionID: String? { capturedSessionID }
+    var reportedPermissionMode: PermissionMode? { capturedPermissionMode }
 
     /// How many user messages written to stdin the CLI has echoed back.
     private(set) var replayedUserMessages = 0
@@ -63,10 +65,14 @@ struct ClaudeWireDecoder: Sendable {
         case "init":
             guard let sessionID = capturedSessionID else { return [] }
             let tools = frame["tools"]?.arrayValue?.compactMap(\.stringValue) ?? []
+            let reportedMode = frame["permissionMode"]?.stringValue
+                .flatMap(PermissionMode.init(rawValue:))
+            capturedPermissionMode = reportedMode
             return [.sessionStarted(SessionStarted(
                 nativeSessionID: sessionID,
                 model: frame["model"]?.stringValue,
-                advertisedTools: tools
+                advertisedTools: tools,
+                permissionMode: reportedMode
             ))]
 
         case "task_started", "task_updated", "task_completed", "task_failed":

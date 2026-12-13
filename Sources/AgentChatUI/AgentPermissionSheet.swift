@@ -143,49 +143,96 @@ public final class InteractivePermissionCoordinator: PermissionResolving {
     @ObservationIgnored private var allowedTools: Set<String> = []
     /// Commands allowed for the rest of this run.
     @ObservationIgnored private var allowedCommands: Set<String> = []
+    @ObservationIgnored private var pendingToken: UUID?
     @ObservationIgnored private var continuation: CheckedContinuation<PermissionDecision, Never>?
-    @ObservationIgnored private var queue: [(PermissionRequest, CheckedContinuation<PermissionDecision, Never>)] = []
+    @ObservationIgnored private var queue: [(token: UUID, request: PermissionRequest, continuation: CheckedContinuation<PermissionDecision, Never>)] = []
+    @ObservationIgnored private var cancelledTokens: Set<UUID> = []
 
     public init() {}
 
     nonisolated public func resolve(_ request: PermissionRequest) async -> PermissionDecision {
-        await withCheckedContinuation { continuation in
+        let token = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                Task { @MainActor in
+                    enqueue(token: token, request: request, continuation: continuation)
+                }
+            }
+        } onCancel: {
             Task { @MainActor in
-                enqueue(request, continuation)
+                self.cancel(token: token)
             }
         }
     }
 
     private func enqueue(
-        _ request: PermissionRequest,
-        _ continuation: CheckedContinuation<PermissionDecision, Never>
+        token: UUID,
+        request: PermissionRequest,
+        continuation: CheckedContinuation<PermissionDecision, Never>
     ) {
+        if cancelledTokens.remove(token) != nil {
+            continuation.resume(returning: .deny)
+            return
+        }
+        let isInteractive = request.toolName == "AskUserQuestion"
+            || request.toolName.lowercased() == "exitplanmode"
+            || request.toolName.lowercased() == "exit_plan_mode"
+
         // Standing allowances answer immediately, without a prompt.
-        if allowedTools.contains(request.toolName) {
+        if !isInteractive, allowedTools.contains(request.toolName) {
             continuation.resume(returning: .allow)
             return
         }
-        if let command = request.command, allowedCommands.contains(command) {
+        if !isInteractive, let command = request.command, allowedCommands.contains(command) {
             continuation.resume(returning: .allow)
             return
         }
-        if request.mode == .bypassPermissions {
+        if !isInteractive, request.mode == .bypassPermissions {
+            continuation.resume(returning: .allow)
+            return
+        }
+        if !isInteractive, request.mode == .acceptEdits, request.category == .fileModification {
             continuation.resume(returning: .allow)
             return
         }
 
         guard pending == nil else {
-            queue.append((request, continuation))
+            queue.append((token, request, continuation))
             return
         }
+        pendingToken = token
         pending = request
         self.continuation = continuation
+    }
+
+    private func cancel(token: UUID) {
+        if pendingToken == token, let continuation {
+            self.continuation = nil
+            pendingToken = nil
+            pending = nil
+            continuation.resume(returning: .deny)
+            presentNextQueued()
+            return
+        }
+        if let index = queue.firstIndex(where: { $0.token == token }) {
+            let entry = queue.remove(at: index)
+            entry.continuation.resume(returning: .deny)
+            return
+        }
+        cancelledTokens.insert(token)
+    }
+
+    private func presentNextQueued() {
+        guard pending == nil, !queue.isEmpty else { return }
+        let next = queue.removeFirst()
+        enqueue(token: next.token, request: next.request, continuation: next.continuation)
     }
 
     /// Answer the pending request and present the next queued one, if any.
     public func respond(_ decision: PermissionDecision) {
         guard let continuation else { return }
         self.continuation = nil
+        pendingToken = nil
 
         switch decision {
         case .allowSessionTool:
@@ -198,19 +245,16 @@ public final class InteractivePermissionCoordinator: PermissionResolving {
 
         pending = nil
         continuation.resume(returning: decision)
-
-        if !queue.isEmpty {
-            let (request, next) = queue.removeFirst()
-            enqueue(request, next)
-        }
+        presentNextQueued()
     }
 
     /// Deny everything outstanding — used when a turn is cancelled.
     public func cancelAll() {
         continuation?.resume(returning: .deny)
         continuation = nil
+        pendingToken = nil
         pending = nil
-        for (_, waiting) in queue { waiting.resume(returning: .deny) }
+        for entry in queue { entry.continuation.resume(returning: .deny) }
         queue.removeAll()
     }
 }

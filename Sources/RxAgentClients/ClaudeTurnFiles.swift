@@ -11,14 +11,17 @@ struct ClaudeTurnFiles {
     let hookSettingsPath: String?
     let mcpConfigPath: String?
     let runToken: String
+    let effectivePermissionMode: PermissionMode
 
     private let directory: URL?
 
     init(request: AgentSendRequest, preapprovedTools: [String]) throws {
         let runToken = UUID().uuidString
         self.runToken = runToken
+        let effectiveMode: PermissionMode = request.planMode ? .plan : request.permissionMode
+        self.effectivePermissionMode = effectiveMode
 
-        let needsHooks = !request.permissionMode.skipsHookPipeline
+        let needsHooks = !effectiveMode.skipsHookPipeline
         let needsMCP = !request.mcpServers.isEmpty || request.toolServer != nil
 
         guard needsHooks || needsMCP else {
@@ -60,7 +63,8 @@ struct ClaudeTurnFiles {
         let settings = try await ApprovalServer.shared.register(
             runToken: runToken,
             resolver: request.permissions,
-            mode: request.permissionMode
+            mode: effectivePermissionMode,
+            threadID: request.threadID
         )
         try settings.write(to: URL(filePath: hookSettingsPath), atomically: true, encoding: .utf8)
     }

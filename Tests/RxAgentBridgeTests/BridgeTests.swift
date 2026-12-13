@@ -247,6 +247,109 @@ struct ApprovalServerTests {
         #expect(status == 404)
     }
 
+    @Test("Native Claude auto mode defers non-interactive tools by returning empty JSON")
+    func nativeAutoModeDefersToCLI() async throws {
+        let server = ApprovalServer()
+        let seen = RecordingResolver.SeenBox()
+        let settings = try await server.register(
+            runToken: "tok-auto",
+            resolver: RecordingResolver(decision: .deny, seen: seen),
+            mode: .auto,
+            reportedCLIMode: .auto
+        )
+        defer { Task { await server.stop() } }
+
+        let url = try #require(hookURL(from: settings))
+        let (status, body) = try await post(
+            url, body: hookPayload(tool: "Bash", input: #"{"command":"npm test"}"#)
+        )
+        #expect(status == 200)
+        #expect(body == "{}")
+        #expect(seen.requests.isEmpty)
+
+        // Interactive tools (AskUserQuestion, ExitPlanMode) still reach the resolver.
+        let (_, askBody) = try await post(
+            url, body: hookPayload(tool: "AskUserQuestion", input: #"{"question":"continue?"}"#)
+        )
+        #expect(JSONValue(jsonString: askBody)?["hookSpecificOutput"]?["permissionDecision"]?.stringValue == "deny")
+        #expect(seen.requests.map(\.toolName) == ["AskUserQuestion"])
+    }
+
+    @Test("Auto mode falls back to resolver when CLI fell back to default mode")
+    func autoModeFallbackToManualPromptsResolver() async throws {
+        let server = ApprovalServer()
+        let seen = RecordingResolver.SeenBox()
+        let settings = try await server.register(
+            runToken: "tok-auto-fallback",
+            resolver: RecordingResolver(decision: .allow, seen: seen),
+            mode: .auto
+        )
+        defer { Task { await server.stop() } }
+
+        await server.recordReportedMode(runToken: "tok-auto-fallback", mode: .default)
+
+        let url = try #require(hookURL(from: settings))
+        let (_, body) = try await post(
+            url, body: hookPayload(tool: "Bash", input: #"{"command":"rm -rf build"}"#)
+        )
+        #expect(JSONValue(jsonString: body)?["hookSpecificOutput"]?["permissionDecision"]?.stringValue == "allow")
+        #expect(seen.requests.count == 1)
+    }
+
+    @Test("Accept Edits defers file edit tools when CLI confirmed acceptEdits, while still prompting Bash")
+    func acceptEditsDefersFileEditsOnly() async throws {
+        let server = ApprovalServer()
+        let seen = RecordingResolver.SeenBox()
+        let settings = try await server.register(
+            runToken: "tok-accept-edits",
+            resolver: RecordingResolver(decision: .deny, seen: seen),
+            mode: .acceptEdits,
+            reportedCLIMode: .acceptEdits
+        )
+        defer { Task { await server.stop() } }
+
+        let url = try #require(hookURL(from: settings))
+        let (_, editBody) = try await post(
+            url, body: hookPayload(tool: "Edit", input: #"{"file_path":"a.swift"}"#)
+        )
+        #expect(editBody == "{}")
+        #expect(seen.requests.isEmpty)
+
+        let (_, bashBody) = try await post(
+            url, body: hookPayload(tool: "Bash", input: #"{"command":"rm -rf build"}"#)
+        )
+        #expect(JSONValue(jsonString: bashBody)?["hookSpecificOutput"]?["permissionDecision"]?.stringValue == "deny")
+        #expect(seen.requests.map(\.toolName) == ["Bash"])
+    }
+
+    @Test("Live updateMode to bypassPermissions auto-approves non-interactive calls and preserves threadID")
+    func liveUpdateModeAndThreadID() async throws {
+        let server = ApprovalServer()
+        let seen = RecordingResolver.SeenBox()
+        let threadID = AgentThreadID()
+        let settings = try await server.register(
+            runToken: "tok-live",
+            resolver: RecordingResolver(decision: .deny, seen: seen),
+            mode: .default,
+            threadID: threadID
+        )
+        defer { Task { await server.stop() } }
+
+        let url = try #require(hookURL(from: settings))
+        await server.updateMode(runToken: "tok-live", mode: .bypassPermissions)
+
+        let (_, bashBody) = try await post(
+            url, body: hookPayload(tool: "Bash", input: #"{"command":"echo hi"}"#)
+        )
+        #expect(JSONValue(jsonString: bashBody)?["hookSpecificOutput"]?["permissionDecision"]?.stringValue == "allow")
+        #expect(seen.requests.isEmpty)
+
+        // ExitPlanMode still asks even in bypass mode.
+        _ = try await post(url, body: hookPayload(tool: "ExitPlanMode", input: "{}"))
+        #expect(seen.requests.count == 1)
+        #expect(seen.requests.first?.threadID == threadID)
+    }
+
     private func hookURL(from settings: String) -> URL? {
         guard let value = JSONValue(jsonString: settings),
               let string = value["hooks"]?["PreToolUse"]?[0]?["hooks"]?[0]?["url"]?.stringValue

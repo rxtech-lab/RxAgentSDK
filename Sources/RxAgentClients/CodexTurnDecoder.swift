@@ -14,7 +14,9 @@ actor CodexTurnDecoder {
     private let turnID: UUID
     private let continuation: AsyncStream<AgentEvent>.Continuation
     private let permissions: any PermissionResolving
-    private let permissionMode: PermissionMode
+    private var permissionMode: PermissionMode
+    private let planMode: Bool
+    private let agentThreadID: AgentThreadID?
     private let clientID: AgentClientID
 
     private var threadID: String?
@@ -38,13 +40,21 @@ actor CodexTurnDecoder {
         continuation: AsyncStream<AgentEvent>.Continuation,
         permissions: any PermissionResolving,
         permissionMode: PermissionMode,
+        planMode: Bool = false,
+        agentThreadID: AgentThreadID? = nil,
         clientID: AgentClientID
     ) {
         self.turnID = turnID
         self.continuation = continuation
         self.permissions = permissions
         self.permissionMode = permissionMode
+        self.planMode = planMode
+        self.agentThreadID = agentThreadID
         self.clientID = clientID
+    }
+
+    func updatePermissionMode(_ mode: PermissionMode) {
+        permissionMode = mode
     }
 
     func recordThreadID(_ id: String) { threadID = id }
@@ -146,16 +156,56 @@ actor CodexTurnDecoder {
         switch method {
         case "item/commandExecution/requestApproval",
              "item/fileChange/requestApproval",
-             "request/approval":
-            let decision = await resolveApproval(params)
+             "request/approval",
+             "execCommandApproval",
+             "applyPatchApproval":
+            // Belt-and-suspenders: even with approvalPolicy "never", older CLI
+            // versions can still escalate. Auto-accept only for Bypass; Auto
+            // routes through Codex's `auto_review` reviewer, so anything that
+            // still reaches the client goes to the resolver.
+            if !planMode && permissionMode == .bypassPermissions {
+                return .success(.object(["decision": .string("accept")]))
+            }
+            let decision = await resolveApproval(method: method, params: params)
             return .success(.object([
                 "decision": .string(decision.isAllowed ? "accept" : "reject"),
             ]))
 
-        case "userInput/request", "mcpServer/elicitation/request":
-            let decision = await resolveApproval(params)
+        case "item/permissions/requestApproval":
+            if !planMode && permissionMode == .bypassPermissions {
+                return .success(.object([
+                    "permissions": params["permissions"] ?? .object([:]),
+                    "scope": .string("turn"),
+                ]))
+            }
+            let decision = await resolveApproval(method: method, params: params)
+            return .success(.object([
+                "permissions": decision.isAllowed ? (params["permissions"] ?? .object([:])) : .object([:]),
+                "scope": .string("turn"),
+            ]))
+
+        case "mcpServer/elicitation/request":
+            let decision = await resolveElicitation(params)
             return .success(.object([
                 "action": .string(decision.isAllowed ? "accept" : "decline"),
+                "content": decision.isAllowed ? .object([:]) : .null,
+                "_meta": .null,
+            ]))
+
+        case "userInput/request":
+            let request = PermissionRequest(
+                id: Self.firstString(params, ["itemId", "callId", "id"]) ?? UUID().uuidString,
+                toolName: "AskUserQuestion",
+                toolInput: params.objectValue ?? [:],
+                mode: permissionMode,
+                threadID: agentThreadID,
+                clientID: clientID
+            )
+            continuation.yield(.permissionRequested(request))
+            let decision = await permissions.resolve(request)
+            applyDecisionModeIfNeeded(decision)
+            return .success(.object([
+                "decision": .string(decision.isAllowed ? "accept" : "reject"),
             ]))
 
         case "item/tool/requestUserInput":
@@ -164,10 +214,12 @@ actor CodexTurnDecoder {
                 toolName: "AskUserQuestion",
                 toolInput: params.objectValue ?? [:],
                 mode: permissionMode,
+                threadID: agentThreadID,
                 clientID: clientID
             )
             continuation.yield(.permissionRequested(request))
             let decision = await permissions.resolve(request)
+            applyDecisionModeIfNeeded(decision)
             switch decision {
             case .allowWithInput(let updated):
                 if let answers = updated["answers"] {
@@ -185,9 +237,20 @@ actor CodexTurnDecoder {
         }
     }
 
-    private func resolveApproval(_ params: JSONValue) async -> PermissionDecision {
+    private func applyDecisionModeIfNeeded(_ decision: PermissionDecision) {
+        if case .allowAndSetMode(let newMode) = decision {
+            permissionMode = newMode
+        }
+    }
+
+    private func resolveApproval(method: String, params: JSONValue) async -> PermissionDecision {
         let command = Self.firstString(params, ["command", "cmd"])
-        let toolName = command == nil ? "Edit" : "Bash"
+        let toolName: String
+        if command != nil || method == "item/commandExecution/requestApproval" || method == "execCommandApproval" {
+            toolName = "Bash"
+        } else {
+            toolName = "Edit"
+        }
 
         var input: [String: JSONValue] = params.objectValue ?? [:]
         if let command { input["command"] = .string(command) }
@@ -197,10 +260,47 @@ actor CodexTurnDecoder {
             toolName: toolName,
             toolInput: input,
             mode: permissionMode,
+            threadID: agentThreadID,
             clientID: clientID
         )
         continuation.yield(.permissionRequested(request))
-        return await permissions.resolve(request)
+        let decision = await permissions.resolve(request)
+        applyDecisionModeIfNeeded(decision)
+        return decision
+    }
+
+    private func resolveElicitation(_ params: JSONValue) async -> PermissionDecision {
+        let serverName = Self.firstString(params, ["serverName", "server_name", "server"]) ?? "mcp"
+        let requestObj = params["request"] ?? params
+        let meta = requestObj["_meta"]
+            ?? requestObj["meta"]
+            ?? params["_meta"]
+            ?? params["meta"]
+            ?? .object([:])
+        let toolTitle = Self.firstString(meta, ["tool_name", "tool_title", "toolTitle", "tool", "name"])
+        let toolName = toolTitle.map { "mcp__\(serverName)__\($0)" } ?? "mcp__\(serverName)"
+
+        var input: [String: JSONValue] = params.objectValue ?? [:]
+        if let message = Self.firstString(requestObj, ["message"]) {
+            input["message"] = .string(message)
+        }
+        if let toolParams = meta["tool_params"] ?? meta["toolParams"] {
+            input["tool_params"] = toolParams
+        }
+
+        let request = PermissionRequest(
+            id: Self.firstString(params, ["elicitationId", "elicitation_id", "itemId", "callId", "id"])
+                ?? UUID().uuidString,
+            toolName: toolName,
+            toolInput: input,
+            mode: permissionMode,
+            threadID: agentThreadID,
+            clientID: clientID
+        )
+        continuation.yield(.permissionRequested(request))
+        let decision = await permissions.resolve(request)
+        applyDecisionModeIfNeeded(decision)
+        return decision
     }
 
     // MARK: - Turn end

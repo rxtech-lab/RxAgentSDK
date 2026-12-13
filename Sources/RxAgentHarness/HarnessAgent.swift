@@ -197,6 +197,11 @@ public actor HarnessAgent {
         runtimes[sessionID]?.task?.cancel()
     }
 
+    public func setPermissionMode(_ mode: PermissionMode, sessionID: String) async {
+        guard let gate = runtimes[sessionID]?.gate else { return }
+        await gate.setMode(mode)
+    }
+
     public func isRunning(sessionID: String) -> Bool {
         runtimes[sessionID]?.task != nil
     }
