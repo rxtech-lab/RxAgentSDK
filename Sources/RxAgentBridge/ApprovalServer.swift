@@ -17,13 +17,22 @@ public actor ApprovalServer {
     public static let defaultMatcher =
         "^(Bash|Edit|Write|MultiEdit|AskUserQuestion|ExitPlanMode|exit_plan_mode|mcp__.*)$"
 
+    private struct Registration {
+        let resolver: any PermissionResolving
+        var mode: PermissionMode
+        /// The permission mode Claude CLI actually reported in `system/init`.
+        /// Distinguishes native `auto` / `acceptEdits` from a fallback to `default`.
+        var reportedCLIMode: PermissionMode?
+        let threadID: AgentThreadID?
+        var inFlightTasks: [UUID: Task<PermissionDecision, Never>] = [:]
+    }
+
     private let server = LoopbackHTTPServer()
     /// Unguessable path segment so another local process can't drive approvals.
     /// RxCode read this from the keychain; a per-process UUID has the same
     /// property with no storage and no dependency.
     private let secret = UUID().uuidString
-    private var resolvers: [String: any PermissionResolving] = [:]
-    private var modes: [String: PermissionMode] = [:]
+    private var registrations: [String: Registration] = [:]
     private var isRunning = false
 
     public init() {}
@@ -50,6 +59,10 @@ public actor ApprovalServer {
     }
 
     public func stop() async {
+        for registration in registrations.values {
+            for task in registration.inFlightTasks.values { task.cancel() }
+        }
+        registrations.removeAll()
         await server.stop()
         isRunning = false
     }
@@ -62,17 +75,39 @@ public actor ApprovalServer {
     public func register(
         runToken: String,
         resolver: any PermissionResolving,
-        mode: PermissionMode
+        mode: PermissionMode,
+        threadID: AgentThreadID? = nil,
+        reportedCLIMode: PermissionMode? = nil
     ) async throws -> String {
         let port = try await start()
-        resolvers[runToken] = resolver
-        modes[runToken] = mode
+        registrations[runToken] = Registration(
+            resolver: resolver,
+            mode: mode,
+            reportedCLIMode: reportedCLIMode,
+            threadID: threadID
+        )
         return hookSettingsJSON(port: port, runToken: runToken)
     }
 
+    /// Records the permission mode the Claude CLI actually started in (from its
+    /// `system/init` frame). Used to tell native `auto` / `acceptEdits` apart
+    /// from a CLI that fell back to `default`.
+    public func recordReportedMode(runToken: String, mode: PermissionMode?) {
+        guard registrations[runToken] != nil else { return }
+        registrations[runToken]?.reportedCLIMode = mode
+    }
+
+    /// Updates the requested permission mode for an active turn without
+    /// restarting the CLI process.
+    public func updateMode(runToken: String, mode: PermissionMode) {
+        guard registrations[runToken] != nil else { return }
+        registrations[runToken]?.mode = mode
+    }
+
     public func unregister(runToken: String) {
-        resolvers.removeValue(forKey: runToken)
-        modes.removeValue(forKey: runToken)
+        if let registration = registrations.removeValue(forKey: runToken) {
+            for task in registration.inFlightTasks.values { task.cancel() }
+        }
     }
 
     func hookSettingsJSON(port: UInt16, runToken: String) -> String {
@@ -102,7 +137,7 @@ public actor ApprovalServer {
         else { return .notFound }
 
         let runToken = components[3]
-        guard let resolver = resolvers[runToken] else {
+        guard let registration = registrations[runToken] else {
             // A hook for a turn we no longer track: let it through rather than
             // deadlocking an agent that outlived our bookkeeping.
             return .json(["hookSpecificOutput": [
@@ -121,18 +156,80 @@ public actor ApprovalServer {
         let toolName = payload["tool_name"]?.stringValue ?? "unknown"
         let toolInput = payload["tool_input"]?.objectValue ?? [:]
 
+        // Native Claude auto / acceptEdits deferral: return no hook decision
+        // (`{}`) so Claude's built-in permission mode (the auto-mode classifier
+        // or acceptEdits workspace guard) judges the tool call instead of the
+        // hook short-circuiting it into allow or prompting the user.
+        if Self.defersToNativeCLIMode(
+            requested: registration.mode,
+            reported: registration.reportedCLIMode,
+            toolName: toolName
+        ) {
+            return .json(string: "{}")
+        }
+
+        // A live switch to Bypass mid-turn auto-approves non-interactive calls.
+        if registration.mode == .bypassPermissions, !Self.isInteractiveTool(toolName) {
+            return .json(string: Self.hookResponse(for: .allow))
+        }
+
         let permissionRequest = PermissionRequest(
             id: payload["tool_use_id"]?.stringValue ?? UUID().uuidString,
             toolName: toolName,
             toolInput: toolInput,
-            mode: modes[runToken] ?? .default,
+            mode: registration.mode,
+            threadID: registration.threadID,
             clientID: .claudeCode
         )
 
         // This await is the point of the whole server: the socket stays open
-        // until a decision arrives (the CLI allows 300s).
-        let decision = await resolver.resolve(permissionRequest)
+        // until a decision arrives (the CLI allows 300s). Track the task so
+        // `unregister(runToken:)` cancels any pending prompt on turn end.
+        let taskID = UUID()
+        let resolver = registration.resolver
+        let task = Task<PermissionDecision, Never> {
+            await resolver.resolve(permissionRequest)
+        }
+        registrations[runToken]?.inFlightTasks[taskID] = task
+        let decision = await task.value
+        registrations[runToken]?.inFlightTasks.removeValue(forKey: taskID)
+
+        if case .allowAndSetMode(let newMode) = decision {
+            registrations[runToken]?.mode = newMode
+        }
+
         return .json(string: Self.hookResponse(for: decision))
+    }
+
+    static func isInteractiveTool(_ toolName: String) -> Bool {
+        let normalized = toolName.lowercased()
+        return toolName == "AskUserQuestion"
+            || normalized == "exitplanmode"
+            || normalized == "exit_plan_mode"
+    }
+
+    static func isFileEditTool(_ toolName: String) -> Bool {
+        switch toolName.lowercased() {
+        case "edit", "write", "multiedit", "multi_edit":
+            true
+        default:
+            false
+        }
+    }
+
+    static func defersToNativeCLIMode(
+        requested: PermissionMode,
+        reported: PermissionMode?,
+        toolName: String
+    ) -> Bool {
+        guard !isInteractiveTool(toolName) else { return false }
+        if requested == .auto, reported == .auto {
+            return true
+        }
+        if requested == .acceptEdits, reported == .acceptEdits, isFileEditTool(toolName) {
+            return true
+        }
+        return false
     }
 
     /// Claude's hook response shape.

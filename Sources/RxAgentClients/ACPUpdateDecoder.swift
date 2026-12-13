@@ -15,12 +15,24 @@ actor ACPUpdateDecoder {
     private var continuation: AsyncStream<AgentEvent>.Continuation?
     private var permissions: (any PermissionResolving)?
     private var permissionMode: PermissionMode = .default
+    private var threadID: AgentThreadID?
+    private var onModeChanged: (@Sendable (PermissionMode) async -> Void)?
     private var startedAt = Date()
     private var configUpdate: JSONValue?
+    private var modeUpdate: String?
 
     func takeConfigUpdate() -> JSONValue? {
         defer { configUpdate = nil }
         return configUpdate
+    }
+
+    func takeModeUpdate() -> String? {
+        defer { modeUpdate = nil }
+        return modeUpdate
+    }
+
+    func updatePermissionMode(_ mode: PermissionMode) {
+        permissionMode = mode
     }
 
     private var messageOpen = false
@@ -38,11 +50,15 @@ actor ACPUpdateDecoder {
         turnID: UUID,
         continuation: AsyncStream<AgentEvent>.Continuation,
         permissions: any PermissionResolving,
-        permissionMode: PermissionMode
+        permissionMode: PermissionMode,
+        threadID: AgentThreadID? = nil,
+        onModeChanged: (@Sendable (PermissionMode) async -> Void)? = nil
     ) {
         self.continuation = continuation
         self.permissions = permissions
         self.permissionMode = permissionMode
+        self.threadID = threadID
+        self.onModeChanged = onModeChanged
         self.startedAt = Date()
         messageOpen = false
         textBlockOpen = false
@@ -60,6 +76,12 @@ actor ACPUpdateDecoder {
 
         if kind == "config_option_update" {
             configUpdate = .object(update)
+            return
+        }
+        if kind == "current_mode_update" {
+            if let modeID = update["currentModeId"]?.stringValue ?? update["modeId"]?.stringValue {
+                modeUpdate = modeID
+            }
             return
         }
         // Ignore historical replay updates emitted during `session/load` before a turn starts.
@@ -198,6 +220,9 @@ actor ACPUpdateDecoder {
     private func writeTextFile(
         _ params: JSONValue
     ) -> Result<JSONValue, JSONRPCConnection.JSONRPCError> {
+        if permissionMode == .plan {
+            return .failure(.init(code: -32000, message: "Plan mode is active: writing files is not permitted."))
+        }
         guard let path = params["path"]?.stringValue,
               let content = params["content"]?.stringValue
         else {
@@ -222,30 +247,63 @@ actor ACPUpdateDecoder {
         _ params: JSONValue
     ) async -> Result<JSONValue, JSONRPCConnection.JSONRPCError> {
         let toolCall = params["toolCall"] ?? .object([:])
-        let normalized = ACPToolNormalizer.normalize(
-            kind: toolCall["kind"]?.stringValue,
-            title: toolCall["title"]?.stringValue ?? "",
-            update: toolCall.objectValue ?? [:],
-            rawInput: toolCall["rawInput"]?.objectValue ?? [:]
-        )
+        let toolCallObject = toolCall.objectValue ?? [:]
+        let rawInput = toolCall["rawInput"]?.objectValue ?? [:]
+        let rawTitle = toolCall["title"]?.stringValue ?? ""
+        let rawKind = toolCall["kind"]?.stringValue
+        let options = params["options"]?.arrayValue ?? []
+
+        let isQuestion = Self.isAskUserPermission(params)
+        let toolName: String
+        let toolInput: [String: JSONValue]
+        if Self.isMCPToolCall(toolCallObject, rawInput: rawInput, title: rawTitle) {
+            // Preserve MCP wrapper titles and rawInput intact so host resolvers
+            // can inspect server/tool metadata without normalization clobbering it.
+            toolName = rawTitle.isEmpty ? (rawKind ?? "Tool") : rawTitle
+            toolInput = rawInput
+        } else {
+            let normalized = ACPToolNormalizer.normalize(
+                kind: rawKind,
+                title: rawTitle,
+                update: toolCallObject,
+                rawInput: rawInput
+            )
+            toolName = normalized.name
+            toolInput = normalized.input
+        }
+
+        if !isQuestion, permissionMode == .bypassPermissions {
+            return Self.permissionOutcome(for: .allow, in: options)
+        }
+        if !isQuestion, permissionMode == .acceptEdits, Self.isFileEdit(kind: rawKind, toolName: toolName) {
+            return Self.permissionOutcome(for: .allow, in: options)
+        }
 
         let request = PermissionRequest(
             id: toolCall["toolCallId"]?.stringValue ?? UUID().uuidString,
-            toolName: normalized.name,
-            toolInput: normalized.input,
+            toolName: toolName,
+            toolInput: toolInput,
             mode: permissionMode,
+            threadID: threadID,
             clientID: clientID
         )
         continuation?.yield(.permissionRequested(request))
 
         let decision = await permissions?.resolve(request) ?? .deny
-        let options = params["options"]?.arrayValue ?? []
-        let wanted = decision.isAllowed ? "allow_once" : "reject_once"
+        if case .allowAndSetMode(let newMode) = decision {
+            permissionMode = newMode
+            if let onModeChanged {
+                await onModeChanged(newMode)
+            }
+        }
+        return Self.permissionOutcome(for: decision, in: options)
+    }
 
-        let optionID = options.first { $0["kind"]?.stringValue == wanted }?["optionId"]?.stringValue
-            ?? options.first { $0["kind"]?.stringValue?.hasPrefix(decision.isAllowed ? "allow" : "reject") == true }?["optionId"]?.stringValue
-            ?? options.first?["optionId"]?.stringValue
-
+    static func permissionOutcome(
+        for decision: PermissionDecision,
+        in options: [JSONValue]
+    ) -> Result<JSONValue, JSONRPCConnection.JSONRPCError> {
+        let optionID = selectOptionID(for: decision, in: options)
         guard let optionID else {
             return .success(.object(["outcome": .object(["outcome": .string("cancelled")])]))
         }
@@ -255,6 +313,80 @@ actor ACPUpdateDecoder {
                 "optionId": .string(optionID),
             ]),
         ]))
+    }
+
+    static func selectOptionID(for decision: PermissionDecision, in options: [JSONValue]) -> String? {
+        func option(matching kind: String) -> String? {
+            options.first { $0["kind"]?.stringValue == kind }?["optionId"]?.stringValue
+        }
+        func option(withPrefix prefix: String) -> String? {
+            options.first { $0["kind"]?.stringValue?.hasPrefix(prefix) == true }?["optionId"]?.stringValue
+        }
+
+        switch decision {
+        case .allowSessionTool, .allowAlwaysCommand:
+            return option(matching: "allow_always")
+                ?? option(matching: "allow_once")
+                ?? option(withPrefix: "allow")
+        case .allow, .allowAndSetMode, .allowWithInput:
+            return option(matching: "allow_once")
+                ?? option(matching: "allow_always")
+                ?? option(withPrefix: "allow")
+        case .deny, .denyWithReason:
+            // Never fall back to `options.first` on deny — that is typically an
+            // allow option and would approve a rejected call.
+            return option(matching: "reject_once")
+                ?? option(matching: "reject_always")
+                ?? option(withPrefix: "reject")
+        }
+    }
+
+    static func isFileEdit(kind: String?, toolName: String) -> Bool {
+        if kind?.lowercased() == "edit" { return true }
+        switch toolName.lowercased() {
+        case "edit", "write", "multiedit", "multi_edit":
+            return true
+        default:
+            return false
+        }
+    }
+
+    static func isMCPToolCall(
+        _ toolCall: [String: JSONValue],
+        rawInput: [String: JSONValue],
+        title: String
+    ) -> Bool {
+        if toolCall["serverName"]?.stringValue != nil { return true }
+        let hasRawServer = rawInput["ServerName"]?.stringValue != nil
+            || rawInput["serverName"]?.stringValue != nil
+            || rawInput["server_name"]?.stringValue != nil
+        let hasRawTool = rawInput["ToolName"]?.stringValue != nil
+            || rawInput["toolName"]?.stringValue != nil
+            || rawInput["tool_name"]?.stringValue != nil
+        if hasRawServer && hasRawTool { return true }
+
+        let lowered = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lowered.hasPrefix("mcp__")
+            || lowered.hasPrefix("mcp tool ")
+            || lowered.hasPrefix("mcp tool:")
+            || lowered.hasPrefix("tool: ")
+            || lowered == "call_mcp_tool"
+    }
+
+    static func isAskUserPermission(_ params: JSONValue) -> Bool {
+        let toolCall = params["toolCall"]?.objectValue ?? [:]
+        let labels = [toolCall["title"]?.stringValue, toolCall["kind"]?.stringValue]
+            + (params["options"]?.arrayValue ?? []).map { $0["name"]?.stringValue }
+        if labels.contains(where: { $0 == "AskUserQuestion" || $0?.contains("ide__ask_user") == true }) {
+            return true
+        }
+        let rawInput = toolCall["rawInput"]?.objectValue
+        let rawTool = rawInput?["ToolName"]?.stringValue
+            ?? rawInput?["toolName"]?.stringValue
+            ?? rawInput?["tool_name"]?.stringValue
+        if rawTool == "ide__ask_user" || rawTool == "AskUserQuestion" { return true }
+        let input = rawInput?["Arguments"]?.objectValue ?? rawInput
+        return input?["question"]?.stringValue != nil && input?["options"]?.arrayValue != nil
     }
 
     // MARK: - Turn end

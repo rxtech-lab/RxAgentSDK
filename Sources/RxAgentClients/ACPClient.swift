@@ -250,11 +250,18 @@ public struct ACPClient: AgentClient {
                 continuation: continuation
             )
 
+            let effectiveMode: PermissionMode = request.planMode ? .plan : request.permissionMode
+            let runtime = self.runtime
+            let threadID = request.threadID
             await session.decoder.begin(
                 turnID: request.turnID,
                 continuation: continuation,
                 permissions: request.permissions,
-                permissionMode: request.permissionMode
+                permissionMode: effectiveMode,
+                threadID: threadID,
+                onModeChanged: { newMode in
+                    await runtime.updatePermissionMode(threadID: threadID, mode: newMode)
+                }
             )
 
             continuation.yield(.sessionStarted(SessionStarted(
@@ -299,6 +306,10 @@ public struct ACPClient: AgentClient {
 
     public func cancel(turn: UUID) async {
         await runtime.cancel(turnID: turn)
+    }
+
+    public func updatePermissionMode(turn: UUID, mode: PermissionMode) async {
+        await runtime.updatePermissionMode(turnID: turn, mode: mode)
     }
 
     /// Tears down the pooled process. Without this an `Agent` that is simply

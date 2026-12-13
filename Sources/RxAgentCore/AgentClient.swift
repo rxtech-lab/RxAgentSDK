@@ -256,6 +256,11 @@ public protocol AgentClient: Sendable {
     /// sending the input as its own turn.
     func steer(turn: UUID, prompt: String, attachments: [AgentAttachment]) async -> Bool
 
+    /// Propagates a mid-turn permission mode change to a running turn (e.g.
+    /// switching an ACP agent's native session mode or updating Claude's
+    /// approval hook policy without restarting the turn).
+    func updatePermissionMode(turn: UUID, mode: PermissionMode) async
+
     /// Release any long-lived resources held for this thread (ACP keeps a child
     /// process alive across turns; the others are no-ops).
     func endSession(thread: AgentThreadID) async
@@ -271,4 +276,5 @@ public extension AgentClient {
     }
     func endSession(thread: AgentThreadID) async {}
     func steer(turn: UUID, prompt: String, attachments: [AgentAttachment]) async -> Bool { false }
+    func updatePermissionMode(turn: UUID, mode: PermissionMode) async {}
 }

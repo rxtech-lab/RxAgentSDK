@@ -47,7 +47,14 @@ public final class Agent {
     public var context: AgentContext
     public var workingDirectory: URL
     public var permissions: any PermissionResolving
-    public var permissionMode: PermissionMode
+    public var permissionMode: PermissionMode {
+        didSet {
+            guard permissionMode != oldValue, let turnID = currentTurnID else { return }
+            let client = activeClient
+            let effectiveMode: PermissionMode = planMode ? .plan : permissionMode
+            Task { await client.updatePermissionMode(turn: turnID, mode: effectiveMode) }
+        }
+    }
     public var planMode: Bool
     public var model: String? {
         didSet {
@@ -471,6 +478,13 @@ public final class Agent {
     private func handle(_ event: AgentEvent, from clientID: AgentClientID) {
         if case .permissionRequested(let request) = event {
             phase = .awaitingPermission(request)
+        } else if case .awaitingPermission = phase, let turnID = currentTurnID {
+            switch event {
+            case .textDelta, .thinkingDelta, .toolCallStarted, .toolCallResult, .messageStarted, .blockStarted:
+                phase = .streaming(turnID: turnID)
+            default:
+                break
+            }
         }
         if case .failed(let error) = event {
             lastError = error

@@ -74,6 +74,10 @@ public struct HarnessAgentClient: AgentClient {
         await TurnRegistry.shared.cancel(turn)
     }
 
+    public func updatePermissionMode(turn: UUID, mode: PermissionMode) async {
+        await TurnRegistry.shared.updatePermissionMode(turn, mode: mode)
+    }
+
     public func endSession(thread: AgentThreadID) async {
         await agent.release(sessionID: thread.rawValue.uuidString)
     }
@@ -324,6 +328,11 @@ actor TurnRegistry {
     func cancel(_ turn: UUID) async {
         guard let entry = turns[turn] else { return }
         await entry.agent.cancel(sessionID: entry.sessionID)
+    }
+
+    func updatePermissionMode(_ turn: UUID, mode: PermissionMode) async {
+        guard let entry = turns[turn] else { return }
+        await entry.agent.setPermissionMode(mode, sessionID: entry.sessionID)
     }
 }
 

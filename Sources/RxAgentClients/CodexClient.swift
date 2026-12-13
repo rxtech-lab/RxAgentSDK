@@ -153,7 +153,18 @@ public struct CodexClient: AgentClient {
             return
         }
 
-        guard await runtime.register(turnID: request.turnID, process: process),
+        let isPlan = Self.isPlanMode(request)
+        let decoder = CodexTurnDecoder(
+            turnID: request.turnID,
+            continuation: continuation,
+            permissions: request.permissions,
+            permissionMode: request.permissionMode,
+            planMode: isPlan,
+            agentThreadID: request.threadID,
+            clientID: id
+        )
+
+        guard await runtime.register(turnID: request.turnID, process: process, decoder: decoder),
               !Task.isCancelled
         else {
             await process.terminate()
@@ -161,14 +172,6 @@ public struct CodexClient: AgentClient {
             return finishCancelled(continuation)
         }
         defer { Task { await runtime.remove(turnID: request.turnID) } }
-
-        let decoder = CodexTurnDecoder(
-            turnID: request.turnID,
-            continuation: continuation,
-            permissions: request.permissions,
-            permissionMode: request.permissionMode,
-            clientID: id
-        )
 
         let connection = JSONRPCConnection(process: process)
         await connection.start(
@@ -354,11 +357,12 @@ public struct CodexClient: AgentClient {
         }
     }
 
-    private func startParams(_ request: AgentSendRequest, configOverride: [String: JSONValue]? = nil) -> JSONValue {
+    func startParams(_ request: AgentSendRequest, configOverride: [String: JSONValue]? = nil) -> JSONValue {
         var params: [String: JSONValue] = [
             "cwd": .string(request.workingDirectory.path),
             "approvalPolicy": .string(effectiveApprovalPolicy(request).rawValue),
             "sandbox": .string(effectiveSandbox(request).rawValue),
+            "approvalsReviewer": .string(effectiveApprovalsReviewer(request)),
         ]
         if let configOverride {
             params["config"] = .object(configOverride)
@@ -367,7 +371,7 @@ public struct CodexClient: AgentClient {
         // developer instructions instead.
         var instructions: [String] = []
         if !request.contextText.isEmpty { instructions.append(request.contextText) }
-        if request.planMode { instructions.append(Self.planModeInstructions) }
+        if Self.isPlanMode(request) { instructions.append(Self.planModeInstructions) }
         if !instructions.isEmpty {
             params["developerInstructions"] = .string(instructions.joined(separator: "\n\n"))
         }
@@ -421,13 +425,18 @@ public struct CodexClient: AgentClient {
             }),
             "approvalPolicy": .string(effectiveApprovalPolicy(request).rawValue),
             "sandboxPolicy": sandboxPolicy(request),
+            "approvalsReviewer": .string(effectiveApprovalsReviewer(request)),
         ]
         if let model = request.model { params["model"] = .string(model) }
         return .object(params)
     }
 
+    private static func isPlanMode(_ request: AgentSendRequest) -> Bool {
+        request.planMode || request.permissionMode == .plan
+    }
+
     private func effectiveApprovalPolicy(_ request: AgentSendRequest) -> CodexApprovalPolicy {
-        if request.planMode { return .onRequest }
+        if Self.isPlanMode(request) { return .onRequest }
         return switch request.permissionMode {
         case .default, .plan: .untrusted
         case .acceptEdits, .auto: .onRequest
@@ -435,8 +444,16 @@ public struct CodexClient: AgentClient {
         }
     }
 
+    /// Auto hands approval requests to Codex's own `auto_review` reviewer, which
+    /// judges each escalation by risk instead of approving everything. Every
+    /// other mode keeps approvals with the user. Sent on every thread and turn
+    /// so switching away from Auto takes the reviewer back out.
+    private func effectiveApprovalsReviewer(_ request: AgentSendRequest) -> String {
+        !Self.isPlanMode(request) && request.permissionMode == .auto ? "auto_review" : "user"
+    }
+
     private func effectiveSandbox(_ request: AgentSendRequest) -> CodexSandboxMode {
-        if request.planMode { return .readOnly }
+        if Self.isPlanMode(request) { return .readOnly }
         return request.permissionMode == .bypassPermissions ? .dangerFullAccess : sandbox
     }
 
@@ -478,31 +495,44 @@ public struct CodexClient: AgentClient {
         await runtime.cancel(turnID: turn)
     }
 
+    public func updatePermissionMode(turn: UUID, mode: PermissionMode) async {
+        await runtime.updatePermissionMode(turnID: turn, mode: mode)
+    }
+
     public func endSession(thread: AgentThreadID) async {}
 }
 
 actor CodexRuntime {
     private var processes: [UUID: ManagedProcess] = [:]
+    private var decoders: [UUID: CodexTurnDecoder] = [:]
     /// Turns stopped before their child registered. Without these a cancel
     /// that arrives during launch finds nothing to signal and is simply lost.
     private var cancelled: Set<UUID> = []
 
     /// Returns false when the turn was already cancelled; the caller must then
     /// tear the process down itself.
-    func register(turnID: UUID, process: ManagedProcess) -> Bool {
+    func register(turnID: UUID, process: ManagedProcess, decoder: CodexTurnDecoder? = nil) -> Bool {
         if cancelled.remove(turnID) != nil { return false }
         processes[turnID] = process
+        if let decoder { decoders[turnID] = decoder }
         return true
+    }
+
+    func updatePermissionMode(turnID: UUID, mode: PermissionMode) async {
+        guard let decoder = decoders[turnID] else { return }
+        await decoder.updatePermissionMode(mode)
     }
 
     func remove(turnID: UUID) {
         processes.removeValue(forKey: turnID)
+        decoders.removeValue(forKey: turnID)
         cancelled.remove(turnID)
     }
 
     /// Interrupts the turn's child and waits for it to actually exit, so the
     /// caller knows the next turn can safely resume the same native thread.
     func cancel(turnID: UUID) async {
+        decoders.removeValue(forKey: turnID)
         guard let process = processes.removeValue(forKey: turnID) else {
             cancelled.insert(turnID)
             return
