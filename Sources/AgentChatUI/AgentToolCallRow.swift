@@ -1,23 +1,181 @@
-import AgentMarkdownUI
 import RxAgentCore
 import SwiftUI
 
-/// A tool call: collapsible header plus a body rendered per tool kind.
-///
-/// The typed bodies are the point. A `Bash` call shown as raw JSON is unreadable;
-/// shown as a terminal line with its output underneath it is obvious at a glance.
-struct AgentToolCallRow: View {
-    let call: AgentToolCall
+/// A group shares its latest action and the totals for successful edits.
+struct AgentTransientGroupRow: View {
+    let calls: [AgentToolCall]
 
     @State private var isExpanded = false
     @Environment(\.agentTheme) private var theme
 
     var body: some View {
+        let changes = AgentToolChanges(calls)
+        VStack(alignment: .leading, spacing: 10) {
+            Button {
+                withAnimation(.snappy(duration: 0.2)) { isExpanded.toggle() }
+            } label: {
+                HStack(spacing: 8) {
+                    if calls.contains(where: \.isError) {
+                        Image(systemName: "exclamationmark.circle").foregroundStyle(theme.danger)
+                            .accessibilityLabel("Tool failed")
+                    } else if calls.contains(where: { !$0.isComplete }) {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Image(systemName: "eye.slash").frame(width: 18)
+                    }
+                    if let latest = calls.last {
+                        Text(latest.actionTitle)
+                            .foregroundStyle(theme.assistantText)
+                            .truncationMode(.middle)
+                    }
+                    Text(calls.count == 1 ? "1 tool call" : "\(calls.count) tool calls")
+                        .monospacedDigit()
+                        .fixedSize()
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 10, weight: .medium))
+                        .rotationEffect(.degrees(isExpanded ? 180 : 0))
+                    if !changes.paths.isEmpty {
+                        totals(changes)
+                    }
+                }
+                .lineLimit(1)
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(theme.secondaryText)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, 6)
+                .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .accessibilityValue(isExpanded ? "Expanded" : "Collapsed")
+            .accessibilityIdentifier("tool-calls-toggle")
+
+            #if !os(iOS)
+            if isExpanded { details }
+            #endif
+        }
+        #if os(iOS)
+        .sensoryFeedback(.selection, trigger: isExpanded)
+        .sheet(isPresented: $isExpanded) {
+            NavigationStack {
+                ScrollView { details.padding() }
+                    .navigationTitle("Tool Calls")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("Done") { isExpanded = false }
+                        }
+                    }
+            }
+            .presentationDetents([.medium, .large])
+        }
+        #endif
+    }
+
+    private func totals(_ changes: AgentToolChanges) -> some View {
+        let count = changes.paths.count
+        return HStack(spacing: 6) {
+            ViewThatFits(in: .horizontal) {
+                Text(count == 1 ? "1 file changed" : "\(count) files changed").fixedSize()
+                Text(count == 1 ? "1 file" : "\(count) files").fixedSize()
+            }
+            .font(.system(size: 12, weight: .medium))
+            if changes.added > 0 {
+                Text("+\(changes.added)")
+                    .foregroundStyle(.green)
+                    .accessibilityLabel("\(changes.added) lines added")
+            }
+            if changes.removed > 0 {
+                Text("−\(changes.removed)")
+                    .foregroundStyle(theme.danger)
+                    .accessibilityLabel("\(changes.removed) lines removed")
+            }
+        }
+        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+        .layoutPriority(1)
+        .contentTransition(.numericText())
+    }
+
+    private var details: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            ForEach(calls) { call in
+                AgentToolCallRow(call: call)
+            }
+        }
+    }
+}
+
+private extension AgentToolCall {
+    var summary: String? {
+        if let path = AgentToolDiff.filePath(.object(input)) ?? input["changes"]?[0]?["path"]?.stringValue {
+            return (path as NSString).lastPathComponent
+        }
+        if let count = input["todos"]?.arrayValue?.count { return "\(count) items" }
+        for key in ["description", "command", "query", "pattern", "url", "title"] {
+            if let value = input[key]?.stringValue, !value.isEmpty { return value }
+        }
+        return nil
+    }
+
+    var actionTitle: String {
+        if let description = input["description"]?.stringValue, !description.isEmpty {
+            return description
+        }
+        let action = name.components(separatedBy: "__").last ?? name
+        guard let summary else { return action }
+        return "\(action) \(summary)"
+    }
+}
+
+/// Each call can be inspected independently. Edits open on their diff, other
+/// tools initially show only their name, target and status.
+struct AgentToolCallRow: View {
+    let call: AgentToolCall
+
+    @State private var expanded: Bool?
+    @Environment(\.agentTheme) private var theme
+
+    var body: some View {
+        let diffs = AgentToolDiff.changes(in: call)
+        let isExpanded = expanded ?? !diffs.isEmpty
         VStack(alignment: .leading, spacing: 0) {
-            header
+            Button {
+                withAnimation(.snappy(duration: 0.18)) { expanded = !isExpanded }
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: diffs.isEmpty ? call.category.systemImage : "pencil")
+                        .foregroundStyle(theme.accent)
+                        .frame(width: 16)
+                    Text(call.name)
+                        .fontWeight(.medium)
+                        .foregroundStyle(theme.assistantText)
+                        .truncationMode(.middle)
+                    if let summary = call.summary {
+                        Text(summary)
+                            .font(theme.monoFont)
+                            .truncationMode(.middle)
+                    }
+                    Spacer(minLength: 0)
+                    statusIndicator
+                    Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 10, weight: .medium))
+                }
+                .font(.system(size: 12))
+                .foregroundStyle(theme.secondaryText)
+                .lineLimit(1)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .accessibilityValue(isExpanded ? "Expanded" : "Collapsed")
+            .accessibilityIdentifier("tool-call-\(call.name)")
+            #if os(iOS)
+            .sensoryFeedback(.selection, trigger: expanded)
+            #endif
+
             if isExpanded {
                 Divider().overlay(theme.toolBorder)
-                body(for: call)
+                detail(diffs)
                     .padding(10)
             }
         }
@@ -29,255 +187,104 @@ struct AgentToolCallRow: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    // MARK: Header
-
-    private var header: some View {
-        Button {
-            withAnimation(.snappy(duration: 0.18)) { isExpanded.toggle() }
-        } label: {
-            HStack(spacing: 8) {
-                Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(theme.secondaryText)
-
-                Image(systemName: call.category.systemImage)
-                    .font(.system(size: 11))
-                    .foregroundStyle(theme.accent)
-
-                Text(call.name)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(theme.assistantText)
-
-                if let summary {
-                    Text(summary)
-                        .font(theme.monoFont)
-                        .foregroundStyle(theme.secondaryText)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
-
-                Spacer(minLength: 0)
-                statusIndicator
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
-            .contentShape(.rect)
-        }
-        .buttonStyle(.plain)
-        .accessibilityIdentifier("tool-call-\(call.name)")
-    }
-
     @ViewBuilder
     private var statusIndicator: some View {
         if call.isError {
             Image(systemName: "xmark.circle.fill")
-                .font(.system(size: 11))
                 .foregroundStyle(theme.danger)
+                .accessibilityLabel("Failed")
         } else if call.isComplete {
-            Image(systemName: "checkmark.circle.fill")
-                .font(.system(size: 11))
-                .foregroundStyle(theme.accent.opacity(0.7))
+            Image(systemName: "checkmark.circle")
+                .foregroundStyle(.green)
+                .accessibilityLabel("Completed")
         } else {
             ProgressView().controlSize(.small)
         }
     }
 
-    /// A one-line gist for the collapsed header.
-    private var summary: String? {
-        guard call.hasCompleteInput else { return nil }
-        switch call.name.lowercased() {
-        case "bash":
-            return call.input["command"]?.stringValue
-        case "read", "edit", "write", "multiedit":
-            return call.input["file_path"]?.stringValue.map {
-                URL(filePath: $0).lastPathComponent
-            }
-        case "grep":
-            return call.input["pattern"]?.stringValue
-        case "todowrite":
-            let count = call.input["todos"]?.arrayValue?.count ?? 0
-            return "\(count) items"
-        default:
-            return nil
-        }
-    }
-
-    // MARK: Bodies
-
-    @ViewBuilder
-    private func body(for call: AgentToolCall) -> some View {
-        switch call.name.lowercased() {
-        case "bash":
-            bashBody
-        case "edit", "write", "multiedit":
-            diffBody
-        case "read":
-            fileBody
-        case "todowrite":
-            todoBody
-        default:
-            genericBody
-        }
-    }
-
-    private var bashBody: some View {
+    private func detail(_ diffs: [AgentToolDiff]) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            if let command = call.input["command"]?.stringValue {
+            if !diffs.isEmpty {
+                ForEach(diffs.indices, id: \.self) { index in
+                    let diff = diffs[index]
+                    if let path = diff.path, index == 0 || path != diffs[index - 1].path {
+                        Text(path)
+                            .foregroundStyle(theme.secondaryText)
+                            .textSelection(.enabled)
+                    }
+                    AgentDiffView(lines: diff.lines)
+                }
+            } else if call.name.lowercased() == "todowrite" {
+                ForEach(TodoExtractor.parse(todoWriteInput: call.input)) { todo in
+                    AgentTodoRow(todo: todo)
+                }
+            } else if let command = call.input["command"]?.stringValue {
                 Text("$ \(command)")
-                    .font(theme.monoFont)
-                    .foregroundStyle(theme.assistantText)
                     .textSelection(.enabled)
+            } else {
+                ForEach(call.input.keys.sorted(), id: \.self) { key in
+                    if let value = call.input[key] {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(key).font(.caption.weight(.medium)).foregroundStyle(theme.secondaryText)
+                            Text(value.stringValue ?? value.jsonString).textSelection(.enabled)
+                        }
+                    }
+                }
             }
             if let result = call.result, !result.isEmpty {
-                outputBlock(result)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private var diffBody: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            if let path = call.input["file_path"]?.stringValue {
-                Text(path)
-                    .font(theme.monoFont)
-                    .foregroundStyle(theme.secondaryText)
-                    .textSelection(.enabled)
-            }
-            ForEach(Array(diffPairs.enumerated()), id: \.offset) { _, pair in
-                AgentDiffView(oldText: pair.old, newText: pair.new)
-            }
-            if let result = call.result, !result.isEmpty, diffPairs.isEmpty {
-                outputBlock(result)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    /// Normalized across Write (content only), Edit (one pair) and MultiEdit
-    /// (an `edits` array) — the three names every provider is mapped onto.
-    private var diffPairs: [(old: String, new: String)] {
-        if let edits = call.input["edits"]?.arrayValue {
-            return edits.map {
-                ($0["old_string"]?.stringValue ?? "", $0["new_string"]?.stringValue ?? "")
-            }
-        }
-        if let content = call.input["content"]?.stringValue {
-            return [("", content)]
-        }
-        if let old = call.input["old_string"]?.stringValue,
-           let new = call.input["new_string"]?.stringValue {
-            return [(old, new)]
-        }
-        return []
-    }
-
-    private var fileBody: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            if let path = call.input["file_path"]?.stringValue {
-                Label(path, systemImage: "doc.text")
-                    .font(theme.monoFont)
-                    .foregroundStyle(theme.secondaryText)
-                    .textSelection(.enabled)
-            }
-            if let result = call.result, !result.isEmpty {
-                outputBlock(result)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private var todoBody: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            ForEach(TodoExtractor.parse(todoWriteInput: call.input)) { todo in
-                AgentTodoRow(todo: todo)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private var genericBody: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            if call.hasCompleteInput, !call.input.isEmpty {
-                Text(JSONValue.object(call.input).jsonString)
-                    .font(theme.monoFont)
-                    .foregroundStyle(theme.secondaryText)
-                    .textSelection(.enabled)
-            }
-            if let result = call.result, !result.isEmpty {
-                outputBlock(result)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private func outputBlock(_ text: String) -> some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            Text(text)
-                .font(theme.monoFont)
-                .foregroundStyle(call.isError ? theme.danger : theme.secondaryText)
-                .textSelection(.enabled)
+                ScrollView([.horizontal, .vertical]) {
+                    Text(result)
+                        .foregroundStyle(call.isError ? theme.danger : theme.secondaryText)
+                        .textSelection(.enabled)
+                        .fixedSize()
+                }
                 .fixedSize(horizontal: false, vertical: true)
+                .frame(maxHeight: 220, alignment: .topLeading)
+            }
         }
-        .frame(maxHeight: 220)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .foregroundStyle(theme.assistantText)
+        .font(theme.monoFont)
     }
 }
 
-// MARK: - Diff
-
-/// A minimal line-level diff. Enough to see what changed without pulling in a
-/// diffing dependency.
 struct AgentDiffView: View {
-    let oldText: String
-    let newText: String
-
+    let lines: [AgentToolDiff.Line]
+    @State private var showAll = false
     @Environment(\.agentTheme) private var theme
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 1) {
-            ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
-                HStack(alignment: .top, spacing: 6) {
-                    Text(line.marker)
-                        .font(theme.monoFont)
-                        .foregroundStyle(color(for: line.kind))
-                        .frame(width: 10, alignment: .leading)
-                    Text(line.text)
-                        .font(theme.monoFont)
-                        .foregroundStyle(theme.assistantText)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(lines.indices.prefix(showAll ? lines.count : 60), id: \.self) { index in
+                let line = lines[index]
+                let color: Color = switch line.kind {
+                case .removed: theme.danger
+                case .added: .green
+                case .context: .clear
+                case .header: theme.accent
                 }
-                .padding(.horizontal, 6)
-                .padding(.vertical, 1)
-                .background(background(for: line.kind))
+                let prefix = line.kind == .removed ? "− " : line.kind == .added ? "+ " : "  "
+                Text(verbatim: prefix + line.text)
+                    .font(theme.monoFont)
+                    .foregroundStyle(line.kind == .header ? theme.secondaryText : theme.assistantText)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(color.opacity(0.13))
+                    .textSelection(.enabled)
+            }
+            if lines.count > 60 {
+                Button(showAll ? "Show less" : "Show \(lines.count - 60) more lines") {
+                    showAll.toggle()
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(theme.accent)
+                .padding(6)
             }
         }
         .clipShape(.rect(cornerRadius: 6))
-    }
-
-    private enum Kind { case removed, added }
-    private struct Line {
-        let kind: Kind
-        let text: String
-        var marker: String { kind == .removed ? "−" : "+" }
-    }
-
-    private var lines: [Line] {
-        var result: [Line] = []
-        if !oldText.isEmpty {
-            result += oldText.components(separatedBy: "\n").map { Line(kind: .removed, text: $0) }
-        }
-        if !newText.isEmpty {
-            result += newText.components(separatedBy: "\n").map { Line(kind: .added, text: $0) }
-        }
-        // Long files would otherwise blow out the row.
-        return Array(result.prefix(60))
-    }
-
-    private func color(for kind: Kind) -> Color {
-        kind == .removed ? theme.danger : theme.accent
-    }
-
-    private func background(for kind: Kind) -> Color {
-        (kind == .removed ? theme.danger : theme.accent).opacity(0.08)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("tool-diff")
     }
 }
 

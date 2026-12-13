@@ -49,6 +49,23 @@ struct ClientSettingsTests {
         #expect(try model.configuredACPClients().map(\.displayName) == ["Google Antigravity", "OpenCode"])
     }
 
+    @Test func signInRequiresNoDefaultLoginAndNoSavedAccount() {
+        let manager = model()
+        #expect(!manager.shouldOfferSignIn(for: manager.runtimes[1]))
+        manager.signedIn.remove("codex")
+        #expect(manager.shouldOfferSignIn(for: manager.runtimes[1]))
+        let work = ClientAccount(name: "Work")
+        manager.nativeAccounts["codex"] = NativeAccounts(accounts: [work])
+        #expect(!manager.shouldOfferSignIn(for: manager.runtimes[1]))
+        manager.nativeAccounts["codex"]?.activeID = work.id
+        manager.expiredAccounts.insert(work.id)
+        #expect(!manager.shouldOfferSignIn(for: manager.runtimes[1]))
+        #expect(manager.shouldOfferSignIn(for: manager.runtimes[2]))
+        manager.signedIn.insert("agy")
+        #expect(!manager.shouldOfferSignIn(for: manager.runtimes[2]))
+        #expect(manager.shouldOfferSignIn(for: manager.installed[0]))
+    }
+
     @Test func completedInstallAndRemovalPersistAcrossManagers() async throws {
         let model = model()
         defer { try? FileManager.default.removeItem(at: model.store.file.deletingLastPathComponent()) }
@@ -156,8 +173,6 @@ struct ClientSettingsTests {
             AgentClientSettingsView(manager: manager, refreshOnAppear: false))
         try await capture(directory, "accounts", 550, 448,
             ClientAccountsSheet(manager: manager, row: codex))
-        try await capture(directory, "account-dropdown", 740, 588,
-            AgentClientSettingsView(manager: manager, openAccountsFor: codex))
         try await capture(directory, "add-account", 520, 410,
             ClientAccountSheet(manager: manager, row: codex, signingOut: false, adding: true) { _ in })
         try await capture(directory, "update", 520, 364,

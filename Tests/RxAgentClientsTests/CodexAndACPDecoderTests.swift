@@ -91,8 +91,9 @@ struct CodexTurnDecoderTests {
     }
 
     /// Codex names items by kind, not by tool name.
-    @Test("A commandExecution item maps to Bash with complete input")
-    func commandExecutionItem() async {
+    @Test("A commandExecution item maps to Bash with complete input and output",
+          arguments: ["output", "aggregatedOutput", "stdout"])
+    func commandExecutionItem(outputKey: String) async {
         let events = await collect { continuation in
             let decoder = makeDecoder(continuation)
             await decoder.handleNotification(method: "item/started", params: .object([
@@ -106,7 +107,7 @@ struct CodexTurnDecoderTests {
                 "item": .object([
                     "type": .string("commandExecution"),
                     "id": .string("item_1"),
-                    "output": .string(" M main.swift"),
+                    outputKey: .string(" M main.swift"),
                 ]),
             ]))
             await decoder.finishTurn(threadID: "t1")
@@ -134,6 +135,84 @@ struct CodexTurnDecoderTests {
             await decoder.finishTurn(threadID: "t1")
         }
         #expect(events.toolStarts[0].1 == "Edit")
+    }
+
+    @Test("The final Codex diff updates its original row or opens a completion-only row",
+          arguments: [true, false])
+    func finalFileChanges(hasStart: Bool) async throws {
+        let changes: JSONValue = .array([.object([
+            "path": .string("App.swift"), "diff": .string("@@ -1 +1 @@\n-old\n+new"),
+        ])])
+        let events = await collect { continuation in
+            let decoder = makeDecoder(continuation)
+            if hasStart {
+                await decoder.handleNotification(method: "item/started", params: .object([
+                    "item": .object([
+                        "type": .string("fileChange"), "id": .string("edit"),
+                        "input": .object(["path": .string("App.swift")]),
+                    ]),
+                ]))
+            }
+            await decoder.handleNotification(method: "item/completed", params: .object([
+                "item": .object([
+                    "type": .string("fileChange"), "id": .string("edit"),
+                    "changes": changes, "status": .string("completed"),
+                ]),
+            ]))
+            await decoder.finishTurn(threadID: "t1")
+        }
+        var transcript = TranscriptReducer()
+        for event in events { _ = transcript.apply(event) }
+        let calls = transcript.messages.flatMap(\.toolCalls)
+        #expect(events.toolStarts.count == 1)
+        #expect(calls.count == 1)
+        let call = try #require(calls.first)
+        #expect(call.name == "Edit")
+        #expect(call.isComplete && !call.isError)
+        #expect(call.input["changes"] == changes)
+        if hasStart { #expect(call.input["path"] == .string("App.swift")) }
+    }
+
+    @Test("Failed and declined Codex changes do not report a successful edit",
+          arguments: ["failed", "declined"])
+    func rejectedFileChanges(status: String) async {
+        let events = await collect { continuation in
+            let decoder = makeDecoder(continuation)
+            await decoder.handleNotification(method: "item/completed", params: .object([
+                "item": .object([
+                    "type": .string("fileChange"), "id": .string("edit"), "status": .string(status),
+                ]),
+            ]))
+        }
+        #expect(events.toolResults.first?.2 == true)
+    }
+
+    @Test("A sparse completion preserves the proposed patch and reports the failure")
+    func sparseFileChangeCompletion() async throws {
+        let changes: JSONValue = .array([.object([
+            "path": .string("App.swift"), "diff": .string("-old\n+new"),
+        ])])
+        let events = await collect { continuation in
+            let decoder = makeDecoder(continuation)
+            await decoder.handleNotification(method: "item/started", params: .object([
+                "item": .object([
+                    "type": .string("fileChange"), "id": .string("edit"), "changes": changes,
+                ]),
+            ]))
+            await decoder.handleNotification(method: "item/completed", params: .object([
+                "item": .object([
+                    "type": .string("fileChange"), "id": .string("edit"), "changes": .array([]),
+                    "failure": .object(["message": .string("Patch rejected")]),
+                ]),
+            ]))
+            await decoder.finishTurn(threadID: "t1")
+        }
+        var transcript = TranscriptReducer()
+        for event in events { _ = transcript.apply(event) }
+        let call = try #require(transcript.messages.flatMap(\.toolCalls).first)
+        #expect(call.input["changes"] == changes)
+        #expect(call.isComplete && call.isError)
+        #expect(call.result == "Patch rejected")
     }
 
     /// The agent's own message items must not surface as tool calls.
@@ -507,6 +586,43 @@ struct ACPUpdateDecoderTests {
 
         #expect(events.toolStarts.contains { $0.1 == "Edit" })
         #expect(events.toolInputs[0].1["new_string"]?.stringValue == "new")
+    }
+
+    @Test("ACP preserves all file paths on completed calls and late diff updates",
+          arguments: [true, false])
+    func multipleFiles(lateUpdate: Bool) async throws {
+        let events = await collect { continuation in
+            let decoder = await session(continuation)
+            if lateUpdate {
+                await decoder.handleNotification(method: "session/update", params: update([
+                    "sessionUpdate": .string("tool_call"),
+                    "toolCallId": .string("tc2"), "kind": .string("edit"),
+                ]))
+            }
+            await decoder.handleNotification(method: "session/update", params: update([
+                "sessionUpdate": .string(lateUpdate ? "tool_call_update" : "tool_call"),
+                "toolCallId": .string("tc2"), "status": .string("completed"),
+                "rawOutput": .string("Changed two files"),
+                "content": .array(["a.swift", "b.swift"].map { path in
+                    .object([
+                        "type": .string("diff"), "path": .string(path),
+                        "oldText": .string("old"), "newText": .string(path),
+                    ])
+                }),
+            ]))
+            await decoder.finishTurn(sessionID: "s1", stopReason: nil)
+        }
+        var transcript = TranscriptReducer()
+        for event in events { _ = transcript.apply(event) }
+        let calls = transcript.messages.flatMap(\.toolCalls)
+        #expect(calls.count == 1)
+        let call = try #require(calls.first)
+        #expect(call.isComplete && !call.isError)
+        #expect(call.result == "Changed two files")
+        #expect(call.input["file_path"] == .string("a.swift"))
+        let edits = try #require(call.input["edits"]?.arrayValue)
+        #expect(edits.compactMap { $0["file_path"]?.stringValue } == ["a.swift", "b.swift"])
+        #expect(edits.compactMap { $0["new_string"]?.stringValue } == ["a.swift", "b.swift"])
     }
 
     @Test("A failed tool call is reported as an error")

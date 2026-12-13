@@ -84,11 +84,15 @@ public enum ACPToolNormalizer {
         }
 
         let primaryPath = diffs[0].path
-        let edits: [JSONValue] = diffs.filter { $0.path == primaryPath }.map { diff in
-            .object([
+        let multipleFiles = diffs.contains { $0.path != primaryPath }
+        let edits: [JSONValue] = diffs.map { diff in
+            var edit: [String: JSONValue] = [
                 "old_string": .string(diff.oldText ?? ""),
                 "new_string": .string(diff.newText),
-            ])
+            ]
+            // Keep the usual single-file MultiEdit payload unchanged.
+            if multipleFiles { edit["file_path"] = .string(diff.path) }
+            return .object(edit)
         }
         return NormalizedToolCall(name: "MultiEdit", input: [
             "file_path": .string(primaryPath),

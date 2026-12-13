@@ -4,7 +4,7 @@ import SwiftUI
 
 private struct AccountBadge: View {
     let account: ClientAccount?
-    var size: CGFloat = 32
+    private let size: CGFloat = 32
     private var tint: Color { account == nil ? .secondary : .accentColor }
 
     var body: some View {
@@ -55,11 +55,15 @@ struct ClientAccountsSheet: View {
                 ClientIcon(row: row)
                 VStack(alignment: .leading, spacing: 3) {
                     Text("\(row.name) Accounts").font(.title2.weight(.semibold))
-                    Text("Choose the account to use for new chats.").foregroundStyle(.secondary)
+                    if row.supportsProfiles {
+                        Text("Choose the account to use for new chats.").foregroundStyle(.secondary)
+                    }
                 }
                 Spacer()
-                Button("Add Account", systemImage: "plus") {
-                    operation = Operation(row: current, adding: true)
+                if row.supportsProfiles {
+                    Button("Add Account", systemImage: "plus") {
+                        operation = Operation(row: current, adding: true)
+                    }
                 }
             }
             .padding(22)
@@ -75,9 +79,11 @@ struct ClientAccountsSheet: View {
                     }
                     .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12))
                     .overlay(RoundedRectangle(cornerRadius: 12).stroke(.quaternary))
-                    Label("Switching starts a new chat if this client has already participated in the conversation.",
-                          systemImage: "bubble.left.and.bubble.right")
-                        .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    if row.supportsProfiles {
+                        Label("Switching starts a new chat if this client has already participated in the conversation.",
+                              systemImage: "bubble.left.and.bubble.right")
+                            .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
                 }
                 .padding(22)
             }
@@ -122,95 +128,20 @@ struct ClientAccountsSheet: View {
                     Button("Switch") { activity.switchAccount(account, for: current, manager: manager) }
                         .accessibilityLabel("Switch to \(name)")
                 }
-                Menu {
-                    Button(target.signedIn ? "Sign In Again…" : "Sign In…") {
-                        operation = Operation(row: target, account: account)
-                    }
-                    if target.canSignOut {
+                if target.canSignOut {
+                    Menu {
                         Button("Sign Out…", role: .destructive) {
                             operation = Operation(row: target, account: account, signingOut: true)
                         }
+                    } label: {
+                        Image(systemName: "ellipsis.circle").font(.title3)
                     }
-                } label: {
-                    Image(systemName: "ellipsis.circle").font(.title3)
+                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                    .accessibilityLabel("Manage \(name)")
                 }
-                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-                .accessibilityLabel("Manage \(name)")
             }
             .padding(.horizontal, 15).frame(height: 65)
         }
-    }
-}
-
-/// Anchoring to the actual row keeps the list scrollable independently of
-/// the menu and lets the menu open upwards near the bottom of the sheet.
-struct AccountAnchor: PreferenceKey {
-    static let defaultValue: Anchor<CGRect>? = nil
-    static func reduce(value: inout Anchor<CGRect>?, nextValue: () -> Anchor<CGRect>?) {
-        value = nextValue() ?? value
-    }
-}
-
-struct ClientAccountDropdown: View {
-    let manager: AgentClientManager
-    let row: ClientRow
-    let select: (ClientAccount?) -> Void
-    let add: () -> Void
-    let manage: () -> Void
-    @State private var hovered: String?
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text("\(row.name) accounts").font(.callout.weight(.medium)).foregroundStyle(.secondary)
-                .lineLimit(1).padding(.horizontal, 9).padding(.vertical, 5)
-            ScrollView {
-                VStack(spacing: 1) {
-                    option(nil)
-                    ForEach(manager.accounts(for: row)) { option($0) }
-                }
-            }
-            .frame(height: CGFloat(min(manager.accounts(for: row).count + 1, 5)) * 35 - 1)
-            .scrollBounceBehavior(.basedOnSize)
-            Divider().padding(.vertical, 3)
-            command("Add Account…", icon: "plus", perform: add)
-            command("Manage Accounts…", icon: "person.2", perform: manage)
-        }
-        .padding(7).frame(width: 232)
-        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 14))
-        .overlay(RoundedRectangle(cornerRadius: 14).stroke(.quaternary))
-        .shadow(color: .black.opacity(0.17), radius: 13, y: 4)
-    }
-
-    private func option(_ account: ClientAccount?) -> some View {
-        let id = account?.id.uuidString ?? "default"
-        let active = manager.activeAccount(for: row)?.id == account?.id
-        return Button { select(account) } label: {
-            HStack(spacing: 9) {
-                AccountBadge(account: account, size: 23)
-                Text(account?.name ?? "Default").lineLimit(1)
-                Spacer()
-                if active { Image(systemName: "checkmark").fontWeight(.semibold).foregroundStyle(Color.accentColor) }
-            }
-            .padding(.horizontal, 9).frame(height: 34).contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .background(Color.accentColor.opacity(hovered == id ? 0.14 : active ? 0.08 : 0), in: RoundedRectangle(cornerRadius: 7))
-        .onHover { hovered = $0 ? id : nil }
-        .accessibilityAddTraits(active ? .isSelected : [])
-    }
-
-    private func command(_ text: String, icon: String, perform: @escaping () -> Void) -> some View {
-        Button(action: perform) {
-            HStack(spacing: 9) {
-                Image(systemName: icon).frame(width: 23).foregroundStyle(.secondary)
-                Text(text)
-                Spacer()
-            }
-            .padding(.horizontal, 9).frame(height: 29).contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .background(Color.accentColor.opacity(hovered == text ? 0.14 : 0), in: RoundedRectangle(cornerRadius: 7))
-        .onHover { hovered = $0 ? text : nil }
     }
 }
 #endif

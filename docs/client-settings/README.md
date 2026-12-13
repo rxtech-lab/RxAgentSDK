@@ -16,7 +16,8 @@ The capture run leaves installed tools and accounts untouched.
 
 ## Accounts
 
-Use the account name next to the client to switch between logins. **Default**
+Choose **Manage → Switch Account** to see the default login and saved profiles. **Sign In** appears when
+there is no default login and no saved profile. **Default**
 uses your original CLI settings. **Add Account** saves the new profile after
 sign-in. **Manage Accounts** lets you switch or sign out of one profile.
 
@@ -36,7 +37,7 @@ sign-in. **Manage Accounts** lets you switch or sign out of one profile.
 
 ## Reproduce the screenshots
 
-From the repository root in a logged-in macOS session, run
+The AppKit captures cover the sheets and lists. The open native menu needs a window capture. Run the following from the repository root in a logged-in macOS session.
 
 ```sh
 RXAGENT_SCREENSHOT_DIR="$PWD/docs/client-settings" swift test --filter ClientSettingsTests

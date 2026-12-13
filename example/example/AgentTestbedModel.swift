@@ -123,7 +123,9 @@ final class AgentTestbedModel {
     init() {
         let manager = AgentClientManager()
         clientManager = manager
-        let workingDirectory = URL(filePath: FileManager.default.currentDirectoryPath)
+        let previewDirectory = Self.usesPreviewClient
+            ? ProcessInfo.processInfo.environment["RXAGENT_PREVIEW_DIRECTORY"] : nil
+        let workingDirectory = URL(filePath: previewDirectory ?? FileManager.default.currentDirectoryPath)
         let sink = noteSink
 
         let clients: [any AgentClient]
@@ -241,6 +243,27 @@ final class AgentTestbedModel {
     }
 
     // MARK: Working directory
+
+    /// Git resolves linked worktrees and nested project directories. A detached
+    /// HEAD or a non-repository folder has no branch to show.
+    @concurrent
+    static func currentBranch(in directory: URL) async -> String? {
+        let git = Process()
+        git.executableURL = URL(filePath: "/usr/bin/git")
+        git.arguments = ["-C", directory.path, "symbolic-ref", "--quiet", "--short", "HEAD"]
+        let output = Pipe()
+        git.standardOutput = output
+        git.standardError = FileHandle.nullDevice
+        do {
+            try git.run()
+            let data = try output.fileHandleForReading.readToEnd() ?? Data()
+            git.waitUntilExit()
+            guard git.terminationStatus == 0 else { return nil }
+            return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .newlines)
+        } catch {
+            return nil
+        }
+    }
 
     func setWorkingDirectory(_ url: URL) {
         agent.workingDirectory = url

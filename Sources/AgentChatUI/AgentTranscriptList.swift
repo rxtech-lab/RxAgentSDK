@@ -34,7 +34,7 @@ public nonisolated struct AgentTranscriptAccessory: Identifiable, Hashable, Send
 public nonisolated struct AgentTranscriptItem: Identifiable, MessageListItem, Equatable, Sendable {
     public nonisolated enum Kind: Equatable, Sendable {
         case message(AgentMessage)
-        /// Consecutive read-only/execution tool calls, collapsed into one row.
+        /// Consecutive tool calls, including edits, collapsed into one row.
         /// Without this a long investigation buries the actual answer.
         case transientGroup([AgentToolCall])
         case accessory(AgentTranscriptAccessory)
@@ -71,7 +71,7 @@ public nonisolated struct AgentTranscriptItem: Identifiable, MessageListItem, Eq
     /// Build rows from a transcript, collapsing runs of transient tool calls.
     ///
     /// A run is consecutive assistant messages that carry nothing but tool
-    /// calls. When a run reaches `transientGroupMinSize` messages it becomes a
+    /// calls. When a run reaches `transientGroupMinSize` calls it becomes a
     /// single ``Kind/transientGroup`` holding every call in order; shorter runs
     /// and everything else stay one row per message. Pass nil to never fold.
     public static func items(
@@ -86,8 +86,9 @@ public nonisolated struct AgentTranscriptItem: Identifiable, MessageListItem, Eq
         var run: [AgentMessage] = []
         func flush() {
             guard !run.isEmpty else { return }
-            if run.count >= minSize {
-                items.append(.transientGroup(run.flatMap(\.toolCalls)))
+            let calls = run.flatMap(\.toolCalls)
+            if calls.count >= minSize {
+                items.append(.transientGroup(calls))
             } else {
                 items.append(contentsOf: run.map { .message($0) })
             }

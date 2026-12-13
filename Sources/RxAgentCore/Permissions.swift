@@ -171,7 +171,8 @@ public struct DenyAllPermissions: PermissionResolving {
 /// Auto-approves read-only tool calls (including provably read-only Bash) and
 /// delegates everything else.
 public struct ReadOnlyAutoApprovePermissions: PermissionResolving {
-    private let fallback: any PermissionResolving
+    /// Lets the chat UI present requests delegated to an interactive coordinator.
+    public let fallback: any PermissionResolving
 
     public init(fallback: any PermissionResolving) {
         self.fallback = fallback

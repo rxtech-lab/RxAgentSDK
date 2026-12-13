@@ -96,34 +96,38 @@ public struct AgentChatView<RowContent: View, Accessories: View>: View {
     }
 
     public var body: some View {
-        VStack(spacing: 0) {
-            if showsToolbar { toolbar }
-
-            // The composer floats over the transcript rather than sitting under
-            // it in a stack, so there is no rule across the window and content
-            // passes behind the input as you scroll. The list is told how tall
-            // the floating chrome is (`bottomInset`) so the last row still comes
-            // to rest just above it.
-            transcript
-                .overlay(alignment: .bottom) { floatingChrome }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(theme.background.ignoresSafeArea())
-        // `select(_:)` refreshes these on a switch, but the first client is
-        // never selected — without this the reasoning picker would stay empty
-        // until the user changed engines.
-        .task { await agent.refreshClientOptions() }
-        .alert("Attachments aren't supported", isPresented: Binding(
-            get: { attachmentSendError != nil },
-            set: { if !$0 { attachmentSendError = nil } }
-        )) {
-            Button("OK") { attachmentSendError = nil }
-        } message: { Text(attachmentSendError ?? "") }
-        .sheet(item: pendingPermission) { request in
-            AgentPermissionSheet(request: request) { decision in
-                (agent.permissions as? InteractivePermissionCoordinator)?.respond(decision)
+        // Keep one editor alive when the first send moves it to the bottom.
+        transcript
+            .overlay {
+                GeometryReader { proxy in
+                    VStack(spacing: 22) {
+                        if isWelcome && proxy.size.height >= floatingChromeHeight + 160 {
+                            AgentWorkspaceWelcome(directory: agent.workingDirectory)
+                        }
+                        floatingChrome
+                    }
+                    .frame(maxWidth: isWelcome ? 720 : .infinity)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: isWelcome ? .center : .bottom)
+                }
             }
-        }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(theme.background.ignoresSafeArea())
+            // `select(_:)` refreshes these on a switch, but the first client is
+            // never selected — without this the reasoning picker would stay empty
+            // until the user changed engines.
+            .task { await agent.refreshClientOptions() }
+            .alert("Attachments aren't supported", isPresented: Binding(
+                get: { attachmentSendError != nil },
+                set: { if !$0 { attachmentSendError = nil } }
+            )) {
+                Button("OK") { attachmentSendError = nil }
+            } message: { Text(attachmentSendError ?? "") }
+            .sheet(item: pendingPermission) { request in
+                AgentPermissionSheet(request: request) { decision in
+                    permissionCoordinator?.respond(decision)
+                }
+                .interactiveDismissDisabled()
+            }
     }
 
     // MARK: Transcript
@@ -173,6 +177,7 @@ public struct AgentChatView<RowContent: View, Accessories: View>: View {
 
             AgentComposer(
                 text: draft,
+                agent: toolbarVisibility == .hidden ? nil : agent,
                 attachments: attachments,
                 isStreaming: isStreaming,
                 completions: completions,
@@ -200,55 +205,10 @@ public struct AgentChatView<RowContent: View, Accessories: View>: View {
         }
     }
 
-    // MARK: Toolbar
-
-    private var toolbar: some View {
-        HStack(spacing: 12) {
-            AgentClientPicker(
-                clients: agent.clients,
-                selection: Binding(
-                    get: { agent.activeClientID },
-                    set: { agent.select($0) }
-                )
-            )
-
-            AgentModelPicker(agent: agent)
-
-            AgentReasoningPicker(agent: agent)
-
-            if let usage = agent.thread.usage {
-                Text("\(AgentTokenFormat.compact(usage.inputTokens + usage.outputTokens)) tokens")
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(theme.secondaryText)
-            }
-
-            Spacer(minLength: 0)
-
-            if let window = agent.thread.contextWindow {
-                Text("\(Int(window.fractionUsed * 100))% context")
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(theme.secondaryText)
-            }
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 8)
-        .background(theme.toolChrome)
-        .overlay(alignment: .bottom) { Divider() }
-    }
-
     // MARK: State
 
-    /// Ours to draw only when the host hasn't taken the job over.
-    private var showsToolbar: Bool {
-        switch toolbarVisibility {
-        // Also when there is a model or a reasoning level to choose: with one
-        // client and no header, those pickers would have nowhere to live.
-        case .automatic: agent.clients.count > 1
-            || !agent.availableReasoningLevels.isEmpty
-            || !agent.availableModels.isEmpty
-        case .visible: true
-        case .hidden: false
-        }
+    private var isWelcome: Bool {
+        toolbarVisibility != .hidden && agent.thread.messages.isEmpty && !isStreaming
     }
 
     /// The host's draft when it supplied one, otherwise our own.
@@ -272,8 +232,8 @@ public struct AgentChatView<RowContent: View, Accessories: View>: View {
     }
 
     /// The foot row earns its place while a turn is running, and afterwards for
-    /// as long as there is a token total to report — which is the only place
-    /// that number appears once a host hides the header.
+    /// as long as there is a token total to report — which keeps the total
+    /// accessible even when a host replaces the built-in controls.
     private var showsFoot: Bool {
         guard !agent.thread.messages.isEmpty else { return false }
         if isStreaming { return true }
@@ -289,9 +249,14 @@ public struct AgentChatView<RowContent: View, Accessories: View>: View {
             .filter { !$0.isEmpty }
     }
 
+    var permissionCoordinator: InteractivePermissionCoordinator? {
+        let resolver = (agent.permissions as? ReadOnlyAutoApprovePermissions)?.fallback ?? agent.permissions
+        return resolver as? InteractivePermissionCoordinator
+    }
+
     private var pendingPermission: Binding<PermissionRequest?> {
         Binding(
-            get: { (agent.permissions as? InteractivePermissionCoordinator)?.pending },
+            get: { permissionCoordinator?.pending },
             set: { _ in }
         )
     }
