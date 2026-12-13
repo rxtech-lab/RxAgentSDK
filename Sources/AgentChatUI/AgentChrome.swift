@@ -1,10 +1,10 @@
 import SwiftUI
 
-/// Whether ``AgentChatView`` draws its own header — the client picker and the
-/// token/context readouts.
+/// Visibility of the built-in workspace and agent controls in the composer.
 public nonisolated enum AgentToolbarVisibility: Sendable, Hashable {
-    /// Shown only when there is more than one client to switch between.
+    /// Only offer options the active client provides.
     case automatic
+    /// Also name a single client with no model choices.
     case visible
     case hidden
 }
@@ -13,13 +13,13 @@ extension EnvironmentValues {
     @Entry public var agentToolbarVisibility: AgentToolbarVisibility = .automatic
 }
 
-/// Whether ``AgentChatView`` folds runs of consecutive tool-only assistant
-/// messages into a single ``AgentTranscriptItem/Kind/transientGroup`` row.
+/// How ``AgentChatView`` groups consecutive calls within a response and across
+/// tool-only assistant messages.
 public nonisolated enum AgentToolCallCollapse: Sendable, Hashable {
-    /// Every message is its own row.
+    /// Show each call individually.
     case never
-    /// Runs of at least `minimum` consecutive tool-only messages fold into one
-    /// row. Anything else — text, thinking, an error — breaks the run.
+    /// Runs of at least `minimum` calls fold into one disclosure. Visible text,
+    /// thinking, and message errors break a run.
     case consecutive(minimum: Int = 2)
 
     /// The run length that triggers a fold, or nil when folding is off.
@@ -32,7 +32,7 @@ public nonisolated enum AgentToolCallCollapse: Sendable, Hashable {
 }
 
 extension EnvironmentValues {
-    @Entry public var agentToolCallCollapse: AgentToolCallCollapse = .never
+    @Entry public var agentToolCallCollapse: AgentToolCallCollapse = .consecutive()
 }
 
 public extension View {
@@ -41,18 +41,33 @@ public extension View {
     /// A long investigation — list, read, search, read again — otherwise
     /// buries the answer under a column of near-identical chips. The host's
     /// row renders the ``AgentTranscriptItem/Kind/transientGroup`` however it
-    /// likes; the default row shows a "N tool calls" disclosure.
+    /// likes. The default row includes file and line counts for applied edits.
     func agentToolCallCollapse(_ mode: AgentToolCallCollapse) -> some View {
         environment(\.agentToolCallCollapse, mode)
     }
 
-    /// Show or hide the chat surface's own header.
-    ///
-    /// Hide it when the host already offers an engine picker of its own through
-    /// `accessories`: two pickers in one window disagree about which is the
-    /// real one, and the header's opaque chrome cuts a band across a window
-    /// that is otherwise meant to read as a single surface.
+    /// Hide the built-in controls when a host supplies its own through ``AgentComposer``.
     func agentToolbar(_ visibility: AgentToolbarVisibility) -> some View {
         environment(\.agentToolbarVisibility, visibility)
+    }
+}
+
+struct AgentWorkspaceContext: Sendable {
+    let branch: String?
+    let onChoose: (@MainActor @Sendable () -> Void)?
+}
+
+extension EnvironmentValues {
+    @Entry var agentWorkspaceContext = AgentWorkspaceContext(branch: nil, onChoose: nil)
+}
+
+public extension View {
+    /// Supply the current branch and an optional folder chooser. The folder
+    /// name and path always come from the agent's working directory.
+    func agentWorkspace(
+        branch: String? = nil,
+        onChoose: (@MainActor @Sendable () -> Void)? = nil
+    ) -> some View {
+        environment(\.agentWorkspaceContext, AgentWorkspaceContext(branch: branch, onChoose: onChoose))
     }
 }

@@ -98,7 +98,7 @@ struct ComposerMetricsTests {
     @Test("The field rests at the low end of composerLines and grows to the high end")
     func fieldGrowsWithinRange() {
         let lines = AgentTheme.standard.composerLines
-        #expect(lines.lowerBound == 5)
+        #expect(lines == 3 ... 12)
 
         // An empty draft still reserves the resting height…
         #expect(lines.clamping(1) == lines.lowerBound)
@@ -121,9 +121,6 @@ struct ComposerMetricsTests {
 @Suite("Chat chrome")
 struct ChatChromeTests {
 
-    /// A host that supplies its own engine picker through `accessories` turns
-    /// the header off; nothing else in the surface is opaque, so this is what
-    /// lets the window's own material show through end to end.
     @Test("Toolbar visibility defaults to automatic")
     func toolbarDefaultsToAutomatic() {
         #expect(EnvironmentValues().agentToolbarVisibility == .automatic)

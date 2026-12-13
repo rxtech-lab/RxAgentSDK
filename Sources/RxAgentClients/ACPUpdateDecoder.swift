@@ -114,13 +114,14 @@ actor ACPUpdateDecoder {
         liveToolCalls.insert(toolCallID)
         continuation?.yield(.toolCallStarted(id: toolCallID, name: normalized.name))
         continuation?.yield(.toolCallInput(id: toolCallID, input: normalized.input))
+        emitResultIfFinished(toolCallID, update: update)
     }
 
     private func emitToolCallUpdate(_ update: [String: JSONValue]) {
         guard let toolCallID = update["toolCallId"]?.stringValue else { return }
 
-        // Diffs often arrive only on the *update*, not the initial call, so a
-        // late diff re-states the tool identity and input.
+        // Diffs often arrive on the update. Replace the input while keeping
+        // an existing row's identity and position in the transcript.
         let diffs = ACPToolNormalizer.diffEntries(in: update)
         if !diffs.isEmpty {
             let normalized = ACPToolNormalizer.normalize(
@@ -137,13 +138,19 @@ actor ACPUpdateDecoder {
             continuation?.yield(.toolCallInput(id: toolCallID, input: normalized.input))
         }
 
+        emitResultIfFinished(toolCallID, update: update)
+    }
+
+    private func emitResultIfFinished(_ toolCallID: String, update: [String: JSONValue]) {
         let status = update["status"]?.stringValue ?? ""
         guard status == "completed" || status == "failed" else { return }
 
-        let content = ACPToolNormalizer.text(from: update["content"] ?? update["rawOutput"])
+        // The content array may contain only a diff, with the tool's
+        // explanation or failure in rawOutput.
+        let content = ACPToolNormalizer.text(from: update["content"])
         continuation?.yield(.toolCallResult(
             id: toolCallID,
-            content: content,
+            content: content.isEmpty ? ACPToolNormalizer.text(from: update["rawOutput"]) : content,
             isError: status == "failed"
         ))
     }

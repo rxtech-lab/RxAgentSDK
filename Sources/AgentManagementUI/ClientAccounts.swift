@@ -43,6 +43,12 @@ extension AgentClientManager {
         row.profile?.accounts ?? nativeAccounts[row.id]?.accounts ?? []
     }
 
+    /// A signed-in CLI default has no named profile. Conversely, a signed-out
+    /// default may have saved profiles that can be selected or reconnected.
+    func shouldOfferSignIn(for row: ClientRow) -> Bool {
+        row.isInstalled && !row.signedIn && accounts(for: row).isEmpty
+    }
+
     func activeAccount(for row: ClientRow) -> ClientAccount? {
         row.profile?.activeAccount ?? nativeAccounts[row.id]?.active
     }

@@ -21,6 +21,8 @@ actor CodexTurnDecoder {
     private var messageOpen = false
     private var textBlockOpen = false
     private var thinkingBlockOpen = false
+    /// A file change can acquire its diff between item/started and item/completed.
+    private var pendingEditInputs: [String: [String: JSONValue]] = [:]
     private var finalUsage: UsageInfo?
     private var didFail = false
     private var failureMessage: String?
@@ -66,13 +68,9 @@ actor CodexTurnDecoder {
             openThinkingBlock()
             continuation.yield(.thinkingDelta(text))
 
-        case "item/started":
+        case "item/started", "item/completed":
             guard let item = params["item"] ?? params["itemInfo"] else { return }
-            emitToolStart(item)
-
-        case "item/completed":
-            guard let item = params["item"] ?? params["itemInfo"] else { return }
-            emitToolCompletion(item)
+            emitTool(item, completed: method == "item/completed")
 
         case "turn/plan/updated":
             guard let object = params.objectValue,
@@ -266,29 +264,39 @@ actor CodexTurnDecoder {
 
     // MARK: - Tool items
 
-    private func emitToolStart(_ item: JSONValue) {
+    private func emitTool(_ item: JSONValue, completed: Bool) {
         guard let name = Self.toolName(from: item), name != "message" else { return }
         let id = Self.firstString(item, ["id", "itemId", "callId"]) ?? UUID().uuidString
+        let arguments = item["input"]?.objectValue ?? item["arguments"]?.objectValue
+        let changes = item["changes"]?.arrayValue ?? arguments?["changes"]?.arrayValue
 
-        openMessage()
-        closeOpenBlocks()
+        // Some file changes arrive complete, with no preceding start. Open a
+        // row in that case, otherwise refine the existing row's arguments.
+        if completed, name == "Edit", var original = pendingEditInputs.removeValue(forKey: id) {
+            if let changes, !changes.isEmpty, original["changes"] != .array(changes) {
+                original["changes"] = .array(changes)
+                continuation.yield(.toolCallInput(id: id, input: original))
+            }
+        } else if !completed || name == "Edit" {
+            openMessage()
+            closeOpenBlocks()
+            var input = arguments
+                ?? item.objectValue?.filter { !["output", "result", "aggregatedOutput", "stdout"].contains($0.key) }
+                ?? [:]
+            if name == "Edit", let changes, !changes.isEmpty { input["changes"] = .array(changes) }
+            continuation.yield(.toolCallStarted(id: id, name: name))
+            continuation.yield(.toolCallInput(id: id, input: input))
+            if !completed, name == "Edit" { pendingEditInputs[id] = input }
+        }
 
-        continuation.yield(.toolCallStarted(id: id, name: name))
-        // Codex delivers complete arguments up front — no accumulation needed.
-        let input = item["input"]?.objectValue
-            ?? item["arguments"]?.objectValue
-            ?? item.objectValue
-            ?? [:]
-        continuation.yield(.toolCallInput(id: id, input: input))
-    }
-
-    private func emitToolCompletion(_ item: JSONValue) {
-        guard let name = Self.toolName(from: item), name != "message" else { return }
-        let id = Self.firstString(item, ["id", "itemId", "callId"]) ?? UUID().uuidString
+        guard completed else { return }
+        let status = item["status"]?.stringValue?.lowercased()
         continuation.yield(.toolCallResult(
             id: id,
             content: Self.toolOutput(from: item),
-            isError: Self.indicatesError(item["error"]) || item["isError"]?.boolValue == true
+            isError: status == "failed" || status == "declined"
+                || Self.indicatesError(item["failure"])
+                || Self.indicatesError(item["error"]) || item["isError"]?.boolValue == true
         ))
     }
 
@@ -333,11 +341,13 @@ actor CodexTurnDecoder {
     }
 
     static func toolOutput(from item: JSONValue) -> String {
-        for key in ["output", "result", "summary", "message"] {
+        for key in ["output", "aggregatedOutput", "stdout", "result", "summary", "message"] {
             guard let value = item[key], !value.isNull else { continue }
             return stringify(value)
         }
-        if let error = item["error"], indicatesError(error) { return stringify(error) }
+        for key in ["error", "failure"] {
+            if let error = item[key], indicatesError(error) { return stringify(error) }
+        }
         return ""
     }
 

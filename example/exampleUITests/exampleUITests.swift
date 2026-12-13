@@ -2,12 +2,17 @@ import XCTest
 
 /// Chat tests use PreviewAgentClient. The client settings test checks local
 /// installation discovery without starting a chat or changing accounts.
+@MainActor
 final class ExampleUITests: XCTestCase {
 
     private func launchApp() -> XCUIApplication {
         let app = XCUIApplication()
-        app.launchArguments += ["-RXAgentPreviewClient", "YES"]
+        app.launchArguments += ["-RXAgentPreviewClient", "YES", "-AppleInterfaceStyle", "Dark"]
+        let root = URL(filePath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        app.launchEnvironment["RXAGENT_PREVIEW_DIRECTORY"] = root.path
         app.launch()
+        app.activate()
         return app
     }
 
@@ -17,7 +22,6 @@ final class ExampleUITests: XCTestCase {
 
     /// Open and cancel the real settings sheets without installing a client
     /// or changing any account. Local CLI discovery runs asynchronously.
-    @MainActor
     func testClientSettings() throws {
         let app = XCUIApplication()
         app.launch()
@@ -31,10 +35,10 @@ final class ExampleUITests: XCTestCase {
         manage.click()
         XCTAssertTrue(app.staticTexts["Agent Clients"].waitForExistence(timeout: 10))
         // Installed clients depend on the machine running the test.
-        let accounts = app.buttons["accounts-codex"]
+        let accounts = app.descendants(matching: .any)["manage-client-codex"].firstMatch
         if accounts.waitForExistence(timeout: 3) {
             accounts.click()
-            let manageAccounts = app.buttons["Manage Accounts…"]
+            let manageAccounts = app.menuItems["Manage Accounts…"]
             XCTAssertTrue(manageAccounts.waitForExistence(timeout: 5))
             manageAccounts.click()
             XCTAssertTrue(app.staticTexts["Codex Accounts"].waitForExistence(timeout: 5))
@@ -63,10 +67,31 @@ final class ExampleUITests: XCTestCase {
         XCTAssertTrue(custom.waitForNonExistence(timeout: 5))
     }
 
+    func testComposerOptions() throws {
+        let app = launchApp()
+        let permission = app.descendants(matching: .any)["permission-mode-menu"].firstMatch
+        XCTAssertTrue(permission.waitForExistence(timeout: 10))
+        permission.click()
+        app.menuItems["Auto"].click()
+        XCTAssertEqual(permission.value as? String, "Auto")
+        let model = app.descendants(matching: .any)["agent-client-picker"].firstMatch
+        model.click()
+        app.menuItems["Preview Deep"].click()
+        XCTAssertEqual(model.value as? String, "Preview Deep")
+        let field = app.textViews.firstMatch
+        field.click()
+        field.typeText("Group tool calls and show the changes in each file.")
+        let effort = app.descendants(matching: .any)["agent-reasoning-picker"].firstMatch
+        effort.click()
+        app.menuItems["High"].click()
+        XCTAssertEqual(effort.value as? String, "High")
+        XCTAssertEqual(field.value as? String, "Group tool calls and show the changes in each file.")
+    }
+
     func testComposerSendsAndAssistantReplies() throws {
         let app = launchApp()
 
-        let field = app.textFields["agent-composer-field"]
+        let field = app.textViews.firstMatch
         XCTAssertTrue(field.waitForExistence(timeout: 10), "composer should be present")
 
         field.click()
@@ -89,21 +114,26 @@ final class ExampleUITests: XCTestCase {
         XCTAssertTrue(prompt.exists, "the user message should remain in the transcript")
     }
 
-    func testToolCallRendersAsACard() throws {
+    func testToolGroupExpandsToCommandAndDiff() throws {
         let app = launchApp()
 
         // The second preview client is scripted to make tool calls.
-        let picker = app.popUpButtons["agent-client-picker"]
+        let picker = app.descendants(matching: .any)["agent-client-picker"].firstMatch
         XCTAssertTrue(picker.waitForExistence(timeout: 10))
         picker.click()
         app.menuItems["Preview (tools)"].click()
 
-        let field = app.textFields["agent-composer-field"]
+        let field = app.textViews.firstMatch
         field.click()
         field.typeText("Clean up the greeting")
         app.buttons["agent-composer-send"].click()
 
+        let group = app.buttons["tool-calls-toggle"]
+        XCTAssertTrue(group.waitForExistence(timeout: 15))
+        XCTAssertTrue(app.buttons["agent-composer-send"].waitForExistence(timeout: 10))
         let bashCard = app.buttons["tool-call-Bash"]
+        XCTAssertFalse(bashCard.exists)
+        group.click()
         XCTAssertTrue(bashCard.waitForExistence(timeout: 20), "a Bash tool card should appear")
 
         // Expanding shows the command and its output.
@@ -113,16 +143,19 @@ final class ExampleUITests: XCTestCase {
         ).firstMatch
         XCTAssertTrue(command.waitForExistence(timeout: 5))
 
-        XCTAssertTrue(
-            app.buttons["tool-call-Edit"].waitForExistence(timeout: 20),
-            "the Edit tool card should appear too"
-        )
+        XCTAssertTrue(app.buttons["tool-call-Edit"].exists)
+        let inserted = app.staticTexts.containing(
+            NSPredicate(format: "value CONTAINS[c] %@", "hello, world")
+        ).firstMatch
+        XCTAssertTrue(inserted.waitForExistence(timeout: 5))
+        group.click()
+        XCTAssertTrue(bashCard.waitForNonExistence(timeout: 5))
     }
 
     func testEventInspectorRecordsTheStream() throws {
         let app = launchApp()
 
-        let field = app.textFields["agent-composer-field"]
+        let field = app.textViews.firstMatch
         XCTAssertTrue(field.waitForExistence(timeout: 10))
         field.click()
         field.typeText("Hello")

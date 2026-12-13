@@ -12,20 +12,18 @@ public struct AgentClientSettingsView: View {
     @State private var catalog: Bool
     @State private var search = ""
     @State private var action: Action?
-    @State private var dropdownID: String?
     private let refreshOnAppear: Bool
     private let embedded: Bool
 
     private enum Action: Identifiable {
-        case install(ClientRow, Bool), account(ClientRow, Bool), edit(ACPClientProfile?), remove(ClientRow)
-        case accounts(ClientRow), addAccount(ClientRow), reconnect(ClientRow, ClientAccount?)
+        case install(ClientRow, Bool), edit(ACPClientProfile?), remove(ClientRow)
+        case accounts(ClientRow), addAccount(ClientRow), signIn(ClientRow, ClientAccount?)
         var id: String {
             switch self {
             case .install(let row, _): "install-" + row.id
-            case .reconnect(let row, _): "reconnect-" + row.id
             case .accounts(let row): "accounts-" + row.id
             case .addAccount(let row): "add-account-" + row.id
-            case .account(let row, _): "account-" + row.id
+            case .signIn(let row, _): "sign-in-" + row.id
             case .edit(let profile): "edit-" + (profile?.id ?? "new")
             case .remove(let row): "remove-" + row.id
             }
@@ -37,11 +35,6 @@ public struct AgentClientSettingsView: View {
         _catalog = State(initialValue: showCatalog)
         self.refreshOnAppear = refreshOnAppear
         self.embedded = embedded
-    }
-
-    init(manager: AgentClientManager, openAccountsFor row: ClientRow) {
-        self.init(manager: manager, refreshOnAppear: false)
-        _dropdownID = State(initialValue: row.id)
     }
 
     public var body: some View {
@@ -64,9 +57,7 @@ public struct AgentClientSettingsView: View {
                     .labelStyle(.iconOnly).help("Refresh clients and check for updates")
                 }
                 if !embedded {
-                    Button("Done") {
-                        if dropdownID != nil { dropdownID = nil } else { dismiss() }
-                    }.keyboardShortcut(.cancelAction)
+                    Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
                 }
             }
             .padding(.horizontal, 24).padding(.vertical, 18)
@@ -97,23 +88,6 @@ public struct AgentClientSettingsView: View {
         .frame(minWidth: embedded ? 0 : 660, idealWidth: embedded ? nil : 740, maxWidth: .infinity,
                minHeight: embedded ? 0 : 510, idealHeight: embedded ? nil : 604, maxHeight: .infinity, alignment: .topLeading)
         .background(embedded ? Color.clear : Color(nsColor: .windowBackgroundColor))
-        .overlayPreferenceValue(AccountAnchor.self) { anchor in
-            if let anchor, let dropdownID,
-               let row = (manager.runtimes + manager.installed).first(where: { $0.id == dropdownID }) {
-                GeometryReader { proxy in
-                    let rect = proxy[anchor]
-                    let height = proxy.size.height
-                    Color.clear.contentShape(Rectangle()).onTapGesture { self.dropdownID = nil }
-                    dropdown(row)
-                        .alignmentGuide(.top) { size in
-                            rect.maxY + size.height + 14 < height
-                                ? -rect.maxY - 6 : -max(10, rect.minY - size.height - 6)
-                        }
-                        .alignmentGuide(.leading) { size in size.width - rect.maxX }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                }
-            }
-        }
         .clientActivity(activity)
         .task { if refreshOnAppear { await manager.refresh() } }
         .sheet(item: $action) { action in
@@ -123,11 +97,9 @@ public struct AgentClientSettingsView: View {
                     catalog = false
                     activity.message = message
                 }
-            case .account(let row, let signingOut):
-                ClientAccountSheet(manager: manager, row: row, signingOut: signingOut,
-                                   account: manager.activeAccount(for: row)) { activity.message = $0 }
-            case .reconnect(let row, let account):
-                ClientAccountSheet(manager: manager, row: row, signingOut: false, account: account) { activity.message = $0 }
+            case .signIn(let row, let account):
+                ClientAccountSheet(manager: manager, row: row, signingOut: false,
+                                   account: account) { activity.message = $0 }
             case .addAccount(let row):
                 ClientAccountSheet(manager: manager, row: row, signingOut: false, adding: true) { activity.message = $0 }
             case .accounts(let row):
@@ -211,73 +183,25 @@ public struct AgentClientSettingsView: View {
                 } else {
                     HStack(spacing: 6) {
                         Circle().fill(statusColor(row)).frame(width: 7, height: 7)
-                        Text(status(row))
+                        Text(status(row)).layoutPriority(1)
+                        if row.supportsProfiles && row.profile?.enabled != false && !manager.accounts(for: row).isEmpty {
+                            Text("·").foregroundStyle(.tertiary)
+                            Text(manager.activeAccount(for: row)?.name ?? "Default")
+                        }
                         if let update = row.update {
                             Text("·").foregroundStyle(.tertiary)
-                            Text("Version \(update) available").foregroundStyle(Color.accentColor)
+                            Text("Version \(update) available").foregroundStyle(Color.accentColor).layoutPriority(1)
                         }
                     }
                     .font(.callout).foregroundStyle(.secondary).lineLimit(1)
                 }
             }
             Spacer(minLength: 6)
-            if catalog {
-                Button("Install…") { action = .install(row, false) }
-                    .disabled(row.kind == .acp && manager.storageError != nil)
-            } else {
-                if row.supportsProfiles && row.profile?.enabled != false {
-                    accountButton(row)
-                }
-                if row.update != nil {
-                    Button("Update…") { action = .install(row, true) }.buttonStyle(.borderedProminent)
-                } else if !row.signedIn && row.profile?.enabled != false {
-                    Button("Sign In…") { action = .account(row, false) }
-                }
-                menu(row)
-            }
+            menu(row)
         }
         .padding(.horizontal, 16).padding(.vertical, 13)
         .frame(minHeight: 68)
         .help(row.path ?? row.entry?.description ?? row.name)
-    }
-
-    private func accountButton(_ row: ClientRow) -> some View {
-        let active = manager.activeAccount(for: row)
-        return Button { dropdownID = row.id } label: {
-            HStack(spacing: 6) {
-                Image(systemName: "person.crop.circle")
-                Text(active?.name ?? (row.signedIn ? "Default" : "Accounts")).lineLimit(1)
-                Image(systemName: "chevron.down").font(.caption.weight(.semibold))
-            }
-            .padding(.horizontal, 9).frame(height: 25)
-            .foregroundStyle(dropdownID == row.id ? Color.accentColor : Color.primary)
-            .background(dropdownID == row.id ? Color.accentColor.opacity(0.12) : Color.secondary.opacity(0.10),
-                        in: RoundedRectangle(cornerRadius: 7))
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .frame(maxWidth: 148, alignment: .trailing)
-        .anchorPreference(key: AccountAnchor.self, value: .bounds) { dropdownID == row.id ? $0 : nil }
-        .accessibilityLabel("\(row.name) accounts")
-        .accessibilityValue(active?.name ?? "Default")
-        .accessibilityIdentifier("accounts-\(row.id)")
-    }
-
-    private func dropdown(_ row: ClientRow) -> some View {
-        ClientAccountDropdown(manager: manager, row: row) { account in
-            dropdownID = nil
-            if let scoped = try? manager.accountRow(row, account: account), !scoped.signedIn {
-                action = .reconnect(scoped, account)
-            } else if manager.activeAccount(for: row)?.id != account?.id {
-                activity.switchAccount(account, for: row, manager: manager)
-            }
-        } add: {
-            dropdownID = nil
-            action = .addAccount(row)
-        } manage: {
-            dropdownID = nil
-            action = .accounts(row)
-        }
     }
 
     private func statusColor(_ row: ClientRow) -> Color {
@@ -303,45 +227,93 @@ public struct AgentClientSettingsView: View {
     }
 
     private func menu(_ row: ClientRow) -> some View {
-        Menu("Manage") {
-            if row.supportsProfiles {
-                Button("Manage Accounts…") { action = .accounts(row) }
-                Button("Add Account…") { action = .addAccount(row) }
-            }
-            Button(row.signedIn ? "Sign In Again…" : "Sign In…") { action = .account(row, false) }
-            if row.canSignOut { Button("Sign Out…") { action = .account(row, true) } }
-            if row.canInstall {
-                Divider()
-                if let update = row.update {
-                    Button("Update to \(update)…") { action = .install(row, true) }
-                }
-                if row.kind != .antigravity {
-                    Button("Install Version…") { action = .install(row, false) }
-                }
-            }
-            if row.kind != .acp || row.profile?.installation.registryID != nil {
-                Button("Check for Updates") {
-                    activity.run("Checking for updates…") {
-                        try await manager.check(row, force: true)
-                        let current = (manager.runtimes + manager.installed).first { $0.id == row.id }
-                        if let update = current?.update {
-                            activity.message = "\(row.name) \(update) is available."
-                        } else if current?.version != nil && current?.latest != nil {
-                            activity.message = "\(row.name) is up to date."
-                        } else { throw ClientError("Couldn’t compare the installed and published versions.") }
+        Menu(row.isInstalled ? "Manage" : "Install") {
+            if row.isInstalled {
+                accountActions(row)
+                if row.canInstall || row.profile?.installation.registryID != nil {
+                    Divider()
+                    if let update = row.update {
+                        Button("Update to \(update)…", systemImage: "arrow.down.circle") {
+                            action = .install(row, true)
+                        }
                     }
+                    if row.canInstall && row.kind != .antigravity {
+                        Button("Install Version…", systemImage: "arrow.down.to.line") {
+                            action = .install(row, false)
+                        }
+                    }
+                    Button("Check for Updates", systemImage: "arrow.clockwise") { checkForUpdates(row) }
                 }
-            }
-            if let profile = row.profile {
-                Divider()
-                Button("Edit Client…") { action = .edit(profile) }
-            }
-            if row.removable {
-                Divider()
-                Button("Remove…", role: .destructive) { action = .remove(row) }
+                if let profile = row.profile {
+                    Divider()
+                    Button("Edit Client…", systemImage: "pencil") { action = .edit(profile) }
+                }
+                if row.removable {
+                    Divider()
+                    Button("Remove…", systemImage: "trash", role: .destructive) { action = .remove(row) }
+                }
+            } else {
+                Button("Install \(row.name)…", systemImage: "arrow.down.circle") {
+                    action = .install(row, false)
+                }
             }
         }
-        .fixedSize().accessibilityLabel("Manage \(row.name)")
+        .fixedSize()
+        .disabled(!row.isInstalled && row.kind == .acp && manager.storageError != nil)
+        .accessibilityLabel(row.isInstalled ? "Manage \(row.name)" : "Install \(row.name)")
+        .accessibilityIdentifier(row.isInstalled ? "manage-client-\(row.id)" : "install-client-\(row.id)")
+    }
+
+    @ViewBuilder private func accountActions(_ row: ClientRow) -> some View {
+        let active = manager.activeAccount(for: row)
+        let accounts = manager.accounts(for: row)
+        if row.supportsProfiles && row.profile?.enabled != false && !accounts.isEmpty {
+            Menu("Switch Account", systemImage: "person.2.circle") {
+                Picker("Account", selection: Binding(
+                    get: { active }, set: { selectAccount($0, for: row) }
+                )) {
+                    Text("Default").tag(nil as ClientAccount?)
+                    ForEach(accounts) { account in
+                        Text(account.name).tag(Optional(account))
+                    }
+                }
+                .pickerStyle(.inline)
+                .labelsHidden()
+            }
+            Divider()
+        }
+        if manager.shouldOfferSignIn(for: row) {
+            Button("Sign In…", systemImage: "person.badge.key") { action = .signIn(row, nil) }
+        }
+        if row.supportsProfiles {
+            Button("Add Account…", systemImage: "person.badge.plus") { action = .addAccount(row) }
+        }
+        if row.supportsProfiles || row.signedIn {
+            Button("Manage Accounts…", systemImage: "person.2") { action = .accounts(row) }
+        }
+    }
+
+    private func selectAccount(_ account: ClientAccount?, for row: ClientRow) {
+        do {
+            let scoped = try manager.accountRow(row, account: account)
+            if !scoped.signedIn {
+                action = .signIn(scoped, account)
+            } else if manager.activeAccount(for: row)?.id != account?.id {
+                activity.switchAccount(account, for: row, manager: manager)
+            }
+        } catch { activity.failure = error.localizedDescription }
+    }
+
+    private func checkForUpdates(_ row: ClientRow) {
+        activity.run("Checking for updates…") {
+            try await manager.check(row, force: true)
+            let current = (manager.runtimes + manager.installed).first { $0.id == row.id }
+            if let update = current?.update {
+                activity.message = "\(row.name) \(update) is available."
+            } else if current?.version != nil && current?.latest != nil {
+                activity.message = "\(row.name) is up to date."
+            } else { throw ClientError("Couldn’t compare the installed and published versions.") }
+        }
     }
 }
 

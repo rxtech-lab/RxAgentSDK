@@ -116,6 +116,21 @@ struct InteractivePermissionCoordinatorTests {
         return PermissionRequest(id: UUID().uuidString, toolName: tool, toolInput: input, mode: mode)
     }
 
+    @Test("Chat presents the example's read-only fallback and preserves automatic read approvals")
+    func readOnlyFallback() async {
+        let coordinator = InteractivePermissionCoordinator()
+        let agent = Agent(clients: [PreviewAgentClient()], permissions: ReadOnlyAutoApprovePermissions(fallback: coordinator))
+        let chat = AgentChatView(agent: agent)
+        #expect(chat.permissionCoordinator === coordinator)
+        #expect(await agent.permissions.resolve(request("Read")) == .allow)
+        #expect(coordinator.pending == nil)
+        let edit = Task { await agent.permissions.resolve(request("Edit")) }
+        while coordinator.pending == nil { await Task.yield() }
+        #expect(chat.permissionCoordinator?.pending?.toolName == "Edit")
+        coordinator.respond(.deny)
+        #expect(await edit.value == .deny)
+    }
+
     @Test("A request becomes pending until answered")
     func pendingThenResolved() async {
         let coordinator = InteractivePermissionCoordinator()

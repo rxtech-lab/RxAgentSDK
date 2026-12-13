@@ -6,7 +6,6 @@ import SwiftUI
 /// group of transient tool calls.
 public struct AgentMessageRow: View {
     private let item: AgentTranscriptItem
-    @Environment(\.agentTheme) private var theme
 
     public init(item: AgentTranscriptItem) {
         self.item = item
@@ -28,6 +27,7 @@ public struct AgentMessageRow: View {
 
 struct AgentMessageBubble: View {
     let message: AgentMessage
+    @Environment(\.agentToolCallCollapse) private var collapse
     @Environment(\.agentTheme) private var theme
 
     var body: some View {
@@ -44,7 +44,7 @@ struct AgentMessageBubble: View {
             Spacer(minLength: 40)
             VStack(alignment: .trailing, spacing: 6) {
                 // Hug the text so short messages get a short bubble; long ones still wrap at the row width.
-                MarkdownView(text: message.plainText, style: theme.markdown, expandsHorizontally: false)
+                MarkdownView(text: message.plainText, style: userMarkdown, expandsHorizontally: false)
                     .textSelection(.enabled)
                 if !message.attachments.isEmpty {
                     attachmentChips
@@ -56,17 +56,25 @@ struct AgentMessageBubble: View {
         }
     }
 
+    private var userMarkdown: MarkdownStyle {
+        var style = theme.markdown
+        style.bodyColor = theme.userText
+        style.codeTextColor = theme.userText
+        return style
+    }
+
     private var attachmentChips: some View {
         HStack(spacing: 6) {
             ForEach(message.attachments) { attachment in
                 AgentAttachmentPreview(attachment: attachment)
-                    .foregroundStyle(theme.secondaryText)
+                    .foregroundStyle(theme.userText)
             }
         }
     }
 
     private var assistantContent: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let renderBlocks = AgentRenderBlock.make(message.blocks, collapse: collapse)
+        return VStack(alignment: .leading, spacing: 10) {
             ForEach(renderBlocks, id: \.id) { block in
                 switch block {
                 case .text(_, let text):
@@ -81,8 +89,11 @@ struct AgentMessageBubble: View {
                 case .thinking(_, let text):
                     AgentThinkingBlock(text: text, isStreaming: message.isStreaming)
 
-                case .toolCall(let call):
+                case .call(let call):
                     AgentToolCallRow(call: call)
+
+                case .group(_, let calls):
+                    AgentTransientGroupRow(calls: calls)
                 }
             }
 
@@ -95,20 +106,56 @@ struct AgentMessageBubble: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
+}
 
-    /// Merge adjacent text blocks so a tool call in the middle of a sentence
-    /// doesn't split the prose into two paragraphs.
-    private var renderBlocks: [AgentBlock] {
-        var result: [AgentBlock] = []
-        for block in message.blocks {
-            if case .text(let id, let text) = block,
-               case .text(let previousID, let previous)? = result.last {
-                result[result.count - 1] = .text(id: previousID, previous + text)
-                _ = id
+// Codex streams many calls inside a single message, while other providers can
+// emit one assistant message per call. Leave the underlying transcript intact.
+nonisolated enum AgentRenderBlock: Identifiable, Equatable {
+    case text(String, String)
+    case thinking(String, String)
+    case call(AgentToolCall)
+    case group(String, [AgentToolCall])
+
+    var id: String {
+        switch self {
+        case .text(let id, _), .thinking(let id, _), .group(let id, _): id
+        case .call(let call): "tool-\(call.id)"
+        }
+    }
+
+    static func make(_ blocks: [AgentBlock], collapse: AgentToolCallCollapse) -> [Self] {
+        var result: [Self] = []
+        var calls: [AgentToolCall] = []
+
+        func flush() {
+            guard let first = calls.first else { return }
+            if let minimum = collapse.minimumRun, calls.count >= minimum {
+                result.append(.group("group-\(first.id)", calls))
             } else {
-                result.append(block)
+                result += calls.map(Self.call)
+            }
+            calls = []
+        }
+
+        for block in blocks {
+            switch block {
+            case .toolCall(let call):
+                calls.append(call)
+            case .text(_, let text):
+                if !calls.isEmpty, text.allSatisfy(\.isWhitespace) { continue }
+                flush()
+                if case .text(let id, let previous) = result.last {
+                    result[result.count - 1] = .text(id, previous + text)
+                } else {
+                    result.append(.text(block.id, text))
+                }
+            case .thinking(_, let text):
+                guard !text.allSatisfy(\.isWhitespace) else { continue }
+                flush()
+                result.append(.thinking(block.id, text))
             }
         }
+        flush()
         return result
     }
 }
@@ -145,45 +192,6 @@ struct AgentThinkingBlock: View {
                     .foregroundStyle(theme.secondaryText)
                     .textSelection(.enabled)
                     .padding(.leading, 16)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-}
-
-// MARK: - Transient group
-
-/// Collapsed summary of a run of read-only tool calls.
-struct AgentTransientGroupRow: View {
-    let calls: [AgentToolCall]
-
-    @State private var isExpanded = false
-    @Environment(\.agentTheme) private var theme
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Button {
-                withAnimation(.snappy(duration: 0.18)) { isExpanded.toggle() }
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                        .font(.system(size: 9, weight: .semibold))
-                    Image(systemName: "eye.slash")
-                        .font(.system(size: 10))
-                    Text("\(calls.count) tool calls")
-                        .font(.caption)
-                }
-                .foregroundStyle(theme.secondaryText)
-            }
-            .buttonStyle(.plain)
-
-            if isExpanded {
-                VStack(alignment: .leading, spacing: 8) {
-                    ForEach(calls) { call in
-                        AgentToolCallRow(call: call)
-                    }
-                }
-                .padding(.leading, 16)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)

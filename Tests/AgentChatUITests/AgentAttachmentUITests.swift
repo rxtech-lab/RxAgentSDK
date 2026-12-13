@@ -36,7 +36,7 @@ struct AgentAttachmentUITests {
 
         field.paste(nil)
         try await Task.sleep(for: .milliseconds(200))
-        try host.capture("/private/tmp/agent-attachment-composer.png")
+        try host.capture("agent-attachment-composer.png")
         let sending = agent.draftAttachments
         try host.press("agent-composer-send")
         try await Task.sleep(for: .milliseconds(100))
@@ -83,7 +83,7 @@ struct AgentAttachmentUITests {
         #expect(agent.draftAttachments[1].kind == .file(file))
         #expect(agent.draftAttachments[2].kind == .file(folder))
         #expect(field.string.isEmpty)
-        try host.capture("/private/tmp/agent-file-folder-attachments.png")
+        try host.capture("agent-file-folder-attachments.png")
     }
 
     @Test("Text paste still inserts at the caret and TIFF screenshots become PNG images")
@@ -174,10 +174,11 @@ private final class AttachmentHost {
     func press(_ identifier: String) throws {
         try #require(buttons(identifier).first).tap()
     }
-    func capture(_ path: String) throws {
+    func capture(_ filename: String) throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(filename)
         let bitmap = try #require(view.bitmapImageRepForCachingDisplay(in: view.bounds))
         view.cacheDisplay(in: view.bounds, to: bitmap)
-        try #require(bitmap.representation(using: .png, properties: [:])).write(to: URL(filePath: path))
+        try #require(bitmap.representation(using: .png, properties: [:])).write(to: url)
     }
 }
 

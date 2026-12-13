@@ -8,6 +8,8 @@ struct ContentView: View {
     /// `let`, which `@Bindable` cannot project through.
     @Bindable private var agent: Agent
 
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var branch: String?
     @State private var isChoosingDirectory = false
     @State private var showingClients = false
     @State private var sidebar: SidebarTab = .sessions
@@ -39,8 +41,8 @@ struct ContentView: View {
                         .background(.orange.opacity(0.12))
                 }
 
-                // The whole point of the SDK: one line for a working chat surface.
                 AgentChatView(agent: model.agent)
+                    .agentWorkspace(branch: branch) { isChoosingDirectory = true }
                     .disabled(model.clientSettingsFailed)
             }
             .toolbar { toolbarContent }
@@ -51,14 +53,26 @@ struct ContentView: View {
         .onChange(of: agent.phase) { _, phase in
             if !phase.isBusy && !showingClients { model.applyClientSettings() }
         }
+        .task(id: branchDirectory) {
+            guard let directory = branchDirectory else { return }
+            let name = await AgentTestbedModel.currentBranch(in: directory)
+            guard !Task.isCancelled else { return }
+            branch = name
+        }
         .fileImporter(
             isPresented: $isChoosingDirectory,
             allowedContentTypes: [.folder]
         ) { result in
             if case .success(let url) = result {
+                branch = nil
                 model.setWorkingDirectory(url)
             }
         }
+    }
+
+    // Refresh after a turn or a switch back from a Git client.
+    private var branchDirectory: URL? {
+        scenePhase == .active && !agent.phase.isBusy ? agent.workingDirectory : nil
     }
 
     // MARK: Sidebar
@@ -80,9 +94,6 @@ struct ContentView: View {
             case .sessions: sessionList
             case .events: eventLog
             }
-
-            Divider()
-            workspaceFooter
         }
     }
 
@@ -136,28 +147,6 @@ struct ContentView: View {
         }
     }
 
-    private var workspaceFooter: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Button {
-                isChoosingDirectory = true
-            } label: {
-                Label(model.agent.workingDirectory.lastPathComponent, systemImage: "folder")
-                    .lineLimit(1)
-                    .truncationMode(.head)
-            }
-            .buttonStyle(.plain)
-            .help(model.agent.workingDirectory.path)
-
-            Text(model.agent.workingDirectory.path)
-                .font(.caption2)
-                .foregroundStyle(.tertiary)
-                .lineLimit(1)
-                .truncationMode(.head)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(10)
-    }
-
     // MARK: Toolbar
 
     @ToolbarContentBuilder
@@ -175,29 +164,6 @@ struct ContentView: View {
             }
         }
 
-        ToolbarItem(placement: .navigation) {
-            Picker("Mode", selection: $agent.permissionMode) {
-                ForEach(PermissionMode.allCases, id: \.self) { mode in
-                    Label(mode.displayName, systemImage: mode.systemImage).tag(mode)
-                }
-            }
-            .pickerStyle(.menu)
-            .help("Permission mode")
-        }
-
-        // Reasoning effort. Draws nothing when the active client has no such
-        // dial, so it costs the toolbar nothing to keep it here.
-        ToolbarItem(placement: .navigation) {
-            AgentReasoningPicker(agent: agent)
-                .help("Reasoning effort")
-        }
-
-        ToolbarItem {
-            Toggle("Plan", isOn: $agent.planMode)
-                .toggleStyle(.button)
-                .help("Ask the agent to plan before acting")
-        }
-
         ToolbarItem {
             Button {
                 model.agent.newThread()
@@ -207,13 +173,12 @@ struct ContentView: View {
             }
         }
 
-        ToolbarItem {
-            Button {
-                model.clearLog()
-            } label: {
-                Label("Clear Log", systemImage: "trash")
+        if sidebar == .events {
+            ToolbarItem {
+                Button("Clear Log", systemImage: "trash") { model.clearLog() }
+                    .help("Clear the event log")
+                    .disabled(model.eventLog.isEmpty)
             }
-            .help("Clear the event log")
         }
     }
 }

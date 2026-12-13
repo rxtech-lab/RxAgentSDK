@@ -263,8 +263,8 @@ including turns that reuse a session. Model choices are discovered from the sess
 reported when the session was created. Unsupported or rejected choices fail the turn
 before a prompt is sent; they do not silently fall back to another model.
 
-`AgentReasoningPicker` renders the choice — in `AgentChatView`'s own header for free, or
-anywhere the host wants it:
+`AgentChatView` includes reasoning and model controls in its composer.
+Hosts can also embed the standalone pickers.
 
 ```swift
 AgentReasoningPicker(agent: agent)
@@ -505,29 +505,28 @@ ability to put a material, an image, or the window's own vibrancy behind the
 conversation. Set it only when the transcript wants a different ground from the rest of
 the surface.
 
-The chat surface also draws a header — the client picker plus token and context readouts
-— whenever the agent has more than one client. A host that offers its own engine picker
-through `accessories` turns it off:
+The built-in composer centers itself below the project name in an empty thread.
+After the first message it moves to the bottom. The model menu lists clients and
+the active client's models. **Thinking** appears when the client offers reasoning
+levels. Use **+** to attach files or toggle Plan Mode on supported clients.
+The footer shows the working directory, context usage when reported, and
+the permission mode for the next turn. To add a branch and a folder chooser,
+supply them from the host.
+
+```swift
+AgentChatView(agent: agent)
+    .agentWorkspace(branch: currentBranch) { isChoosingDirectory = true }
+```
+
+The [macOS example](example/example/ContentView.swift) refreshes the branch
+after a turn or when the app becomes active. For a standalone `AgentComposer`,
+pass `agent:` to get these controls. If the host supplies its own controls,
+hide the built-in ones. Token totals remain in the transcript.
 
 ```swift
 AgentChatView(agent: agent, accessories: { EngineMenu() })
     .agentToolbar(.hidden)
 ```
-
-Worth doing for looks as well as for sense: the header is the one piece of opaque chrome
-in the surface, so with it hidden and both grounds clear, a window's own material shows
-through from the title bar to the composer.
-
-Hiding it doesn't cost you the token count. The transcript ends in a foot row —
-`AgentStreamingIndicator` — that pulses three dots while a turn is in flight and reports
-the thread's running total beside them. It is a transcript row rather than chrome, so it
-scrolls with the conversation and sits at the end of the last answer, where the eye
-already is. `MessageList` counts it as an accessory, so it never gets pinned space
-reserved for it the way a real message would. It stays after the turn ends for as long as
-there is a total worth showing, dots gone.
-
-The foot row and the composer are both Liquid Glass, and neither is tinted: a fill heavy
-enough to read as on-theme is heavy enough to turn the glass back into a slab.
 
 A completion source is a trigger character and a query→rows function. A row either
 inserts text (a mention) or runs something (a command); the popup is the same either way.
@@ -551,7 +550,22 @@ switching conversations does not move them into another draft.
 Images are imported as bytes (TIFF screenshots are converted to PNG), delivered as
 image inputs to Codex, Claude Code, and OpenAI-compatible clients, and replayed on
 later OpenAI-compatible turns. Files and folders remain local path references for
-the agent's tools. Engines without attachment support do not offer the add button.
+the agent's tools. Only engines with attachment support offer the file picker.
+
+### Tool calls and diffs
+
+The default chat groups adjacent calls in one response and across consecutive
+tool-only messages. Expand the summary to see each command, its output, and
+per-file changes. Successful edits contribute to the file and line counts.
+Pending and failed edits still show their proposed changes in the detail view.
+
+```swift
+AgentChatView(agent: agent).agentToolCallCollapse(.consecutive(minimum: 3))
+AgentChatView(agent: agent).agentToolCallCollapse(.never)
+```
+
+A custom row can render `AgentTranscriptItem.Kind.transientGroup` directly.
+Use `.never` to receive the original message rows.
 
 ### Dynamic spacing
 
@@ -602,7 +616,7 @@ public enum AgentEvent: Sendable {
     case textDelta(String)
     case thinkingDelta(String)
     case toolCallStarted(id: String, name: String)
-    case toolCallInput(id: String, input: [String: JSONValue])   // complete, once
+    case toolCallInput(id: String, input: [String: JSONValue])   // complete, keyed by call ID
     case toolCallResult(id: String, content: String, isError: Bool)
     case todos([TodoItem])
     case permissionRequested(PermissionRequest)
@@ -613,7 +627,9 @@ public enum AgentEvent: Sendable {
 ```
 
 Claude streams tool arguments as JSON fragments; `PartialBlockAssembler` accumulates
-them internally and emits `toolCallInput` exactly once, complete. `TranscriptReducer`
+them internally and emits one complete `toolCallInput`. Codex and ACP may
+send a replacement input with the same call ID when a diff arrives later.
+`TranscriptReducer`
 folds events into `[AgentMessage]`. Both are pure value types — testable from a literal
 array of events, with no process and no UI.
 
@@ -697,11 +713,14 @@ returns `false`, so retry after queued work finishes. The
 
 ### Switching accounts
 
-Click the [account dropdown](docs/client-settings/account-dropdown.png) on an
-installed client. **Add Account** opens a separate sign-in sheet. Give the
-account a local name such as Work. The selection is saved per client. **Default**
-keeps the original CLI configuration. [Manage Accounts](docs/client-settings/accounts.png)
-lets you switch or sign out of one account at a time.
+Choose **Manage → Switch Account** to see the default login and saved profiles.
+A checkmark marks the current selection. **Default** uses the original CLI
+configuration. The submenu appears when the client has saved profiles.
+
+**Sign In** appears only when the client has neither a default login nor saved
+profiles. **Add Account** opens a sign-in sheet for a new named profile.
+To sign out, open [Manage Accounts](docs/client-settings/accounts.png) and
+use the menu beside the account.
 
 ```swift
 let accounts = manager.accounts(for: .codex)

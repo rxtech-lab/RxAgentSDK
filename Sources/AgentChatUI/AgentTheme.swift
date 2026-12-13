@@ -14,6 +14,8 @@ public struct AgentTheme: Sendable {
     public var toolChrome: Color
     public var toolBorder: Color
     public var accent: Color
+    /// Foreground on the filled send button.
+    public var onAccent: Color = .white
     public var danger: Color
     public var background: Color
     /// Ground behind the transcript itself.
@@ -47,7 +49,7 @@ public struct AgentTheme: Sendable {
         cornerRadius: CGFloat,
         rowPadding: EdgeInsets,
         listBackground: Color = .clear,
-        composerLines: ClosedRange<Int> = 5 ... 12
+        composerLines: ClosedRange<Int> = 3 ... 12
     ) {
         self.userBubble = userBubble
         self.userText = userText
@@ -69,21 +71,24 @@ public struct AgentTheme: Sendable {
     public static let standard: AgentTheme = {
         var markdown = MarkdownStyle()
         markdown.bodyFontSize = 14
-        return AgentTheme(
-            userBubble: Color(light: .hex(0xEEF2FF), dark: .hex(0x27314F)),
-            userText: Color(light: .hex(0x111827), dark: .hex(0xF3F4F6)),
-            assistantText: Color(light: .hex(0x111827), dark: .hex(0xE5E7EB)),
-            secondaryText: Color(light: .hex(0x6B7280), dark: .hex(0x9CA3AF)),
-            toolChrome: Color(light: .hex(0xF6F7F9), dark: .hex(0x1C1F26)),
-            toolBorder: Color(light: .hex(0xE3E6EB), dark: .hex(0x2E333D)),
-            accent: Color(light: .hex(0x2563EB), dark: .hex(0x60A5FA)),
+        var theme = AgentTheme(
+            userBubble: Color(light: .hex(0x3C3929), dark: .hex(0x42423D)),
+            userText: Color(light: .hex(0xF5F4EF), dark: .hex(0xE8E5DC)),
+            assistantText: Color(light: .hex(0x3C3929), dark: .hex(0xD9D7D0)),
+            secondaryText: Color(light: .hex(0x595651), dark: .hex(0xB0B0AA)),
+            toolChrome: Color(light: .hex(0xFAF9F6), dark: .hex(0x2A2A27)),
+            toolBorder: Color(light: .hex(0xD5D2C8), dark: .hex(0x3B3B36)),
+            accent: Color(light: .hex(0xAE482A), dark: .hex(0xD97757)),
             danger: Color(light: .hex(0xB91C1C), dark: .hex(0xF87171)),
-            background: Color(light: .hex(0xFFFFFF), dark: .hex(0x101317)),
+            background: Color(light: .hex(0xF5F4EF), dark: .hex(0x21211E)),
             monoFont: .system(size: 12, design: .monospaced),
             markdown: markdown,
             cornerRadius: 10,
             rowPadding: EdgeInsets(top: 8, leading: 20, bottom: 20, trailing: 20)
         )
+        theme.markdown.bodyColor = theme.assistantText
+        theme.onAccent = Color(light: .white, dark: .hex(0x21211E))
+        return theme
     }()
 
     public static let compact: AgentTheme = {

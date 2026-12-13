@@ -20,10 +20,11 @@ import AppKit
 /// - **Completion popups float above the field** instead of pushing the
 ///   transcript around.
 ///
-/// Everything app-specific arrives through `completions` and `accessories`, so
-/// the view itself knows nothing about projects, backends, or slash commands.
+/// Supply an agent for the built-in client, model, thinking, and permission
+/// controls. Standalone hosts can supply just their own accessories.
 public struct AgentComposer<Accessories: View>: View {
     @Binding private var text: String
+    private let agent: Agent?
     private let attachments: [AgentAttachment]
     private let isStreaming: Bool
     private let placeholder: String
@@ -53,6 +54,7 @@ public struct AgentComposer<Accessories: View>: View {
 
     public init(
         text: Binding<String>,
+        agent: Agent? = nil,
         attachments: [AgentAttachment] = [],
         isStreaming: Bool = false,
         placeholder: String = "Message the agent…",
@@ -70,6 +72,7 @@ public struct AgentComposer<Accessories: View>: View {
         @ViewBuilder accessories: () -> Accessories
     ) {
         self._text = text
+        self.agent = agent
         self.attachments = attachments
         self.isStreaming = isStreaming
         self.placeholder = placeholder
@@ -90,47 +93,34 @@ public struct AgentComposer<Accessories: View>: View {
     public var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             if !queuedTurns.isEmpty { queuedStrip }
-            VStack(alignment: .leading, spacing: 6) {
-                if !attachments.isEmpty { attachmentRow }
-                HStack(alignment: .bottom, spacing: 8) {
-                    field
-                    actionButton
-                }
-
-                if onAddAttachments != nil || !(accessories is EmptyView) {
+            VStack(alignment: .leading, spacing: 0) {
+                VStack(alignment: .leading, spacing: 10) {
+                    if !attachments.isEmpty { attachmentRow }
+                    field.padding(.horizontal, 4)
                     HStack(spacing: 8) {
-                        if onAddAttachments != nil {
-                            Button(action: presentAttachmentPicker) {
-                                Image(systemName: "plus")
-                            }
-                            .buttonStyle(.plain)
-                            .help("Add files or folders")
-                            .accessibilityLabel("Add attachments")
-                            .accessibilityIdentifier("agent-composer-add-attachment")
-                        }
+                        addControl
                         accessories
                         Spacer(minLength: 0)
+                        if let agent { AgentComposerOptions(agent: agent) }
+                        actionButtons
                     }
+                    .frame(minHeight: 32)
+                }
+                .padding(.horizontal, 14)
+                .padding(.top, 16)
+                .padding(.bottom, 10)
+
+                if let agent {
+                    Rectangle().fill(theme.toolBorder.opacity(0.7)).frame(height: 1)
+                    AgentComposerFooter(agent: agent)
                 }
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            // Floats over the transcript, so it is glass rather than a solid
-            // slab: content reads through faintly and the window's own ground
-            // carries on behind the field instead of stopping at its edge. No
-            // tint over it — a fill heavy enough to be "on-theme" is heavy
-            // enough to turn the glass back into a slab.
-            #if os(visionOS)
-            .background(.regularMaterial, in: fieldShape)
-            #else
-            .glassEffect(.regular, in: fieldShape)
-            #endif
-            .overlay {
-                fieldShape
-                    .strokeBorder(borderColor, lineWidth: isDropTargeted ? 2 : 1)
-            }
+            .background(theme.toolChrome)
             .clipShape(fieldShape)
-            .shadow(color: .black.opacity(0.16), radius: 12, y: 4)
+            .overlay {
+                fieldShape.strokeBorder(isDropTargeted ? theme.accent : theme.toolBorder,
+                                        lineWidth: isDropTargeted ? 2 : 1)
+            }
             // Anchored above the field so opening it never reflows anything.
             .overlay(alignment: .topLeading) {
                 if let query = activeQuery, !visibleItems(for: query).isEmpty {
@@ -143,9 +133,14 @@ public struct AgentComposer<Accessories: View>: View {
                 }
             }
         }
-        .padding(.horizontal, 12)
+        .padding(.horizontal, 8)
         .padding(.top, 8)
         .padding(.bottom, 12)
+        #if os(iOS)
+        .sensoryFeedback(.impact(weight: .light), trigger: isStreaming)
+        .sensoryFeedback(.selection, trigger: attachments.map(\.id))
+        .sensoryFeedback(.selection, trigger: queuedTurns.map(\.id))
+        #endif
         .onChange(of: text) { _, _ in
             selectedCompletion = 0
             historyIndex = -1
@@ -179,7 +174,7 @@ public struct AgentComposer<Accessories: View>: View {
             hasMarkedText: $hasMarkedText,
             focusTrigger: focusTrigger,
             font: .systemFont(ofSize: 14),
-            textColor: .labelColor,
+            textColor: NSColor(theme.assistantText),
             placeholder: placeholder,
             handlers: AgentTextInputHandlers(
                 onReturn: handleReturn,
@@ -207,6 +202,7 @@ public struct AgentComposer<Accessories: View>: View {
             handlers: AgentTextInputHandlers(onReturn: handleReturn)
         )
         .font(.system(size: 14))
+        .foregroundStyle(theme.assistantText)
         .lineLimit(theme.composerLines)
         .accessibilityIdentifier("agent-composer-field")
         #endif
@@ -226,14 +222,63 @@ public struct AgentComposer<Accessories: View>: View {
         return CGFloat(theme.composerLines.clamping(lines)) * lineHeight
     }
 
-    private var borderColor: Color {
-        if isDropTargeted { return theme.accent }
-        return isInputFocused ? theme.accent.opacity(0.5) : theme.toolBorder
+    private var fieldShape: RoundedRectangle {
+        RoundedRectangle(cornerRadius: theme.cornerRadius + 10, style: .continuous)
     }
 
-    /// Softer and rounder than a row card — it has to read as floating.
-    private var fieldShape: RoundedRectangle {
-        RoundedRectangle(cornerRadius: theme.cornerRadius + 8, style: .continuous)
+    @ViewBuilder
+    private var addControl: some View {
+        if let agent, agent.activeClient.capabilities.contains(.planMode) || agent.planMode {
+            Menu {
+                if onAddAttachments != nil {
+                    Button("Attach files or folders…", systemImage: "paperclip", action: presentAttachmentPicker)
+                        .accessibilityIdentifier("agent-composer-add-attachment")
+                    Divider()
+                }
+                Toggle("Plan Mode", systemImage: "list.bullet.rectangle",
+                       isOn: Binding(get: { agent.planMode }, set: { agent.planMode = $0 }))
+            } label: {
+                plusIcon
+            }
+            .agentPickerChrome(borderless: true)
+            .menuIndicator(.hidden)
+            .tint(theme.accent)
+            .fixedSize()
+            .help("Add")
+            .accessibilityLabel("Add")
+            .accessibilityIdentifier("agent-composer-add-menu")
+            #if os(iOS)
+            .sensoryFeedback(.selection, trigger: agent.planMode)
+            #endif
+            if agent.planMode {
+                Button { agent.planMode = false } label: {
+                    HStack(spacing: 4) {
+                        Text("Plan")
+                        Image(systemName: "xmark").font(.caption2)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(theme.accent.opacity(0.12), in: .capsule)
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(theme.accent)
+                .accessibilityLabel("Exit Plan Mode")
+            }
+        } else if onAddAttachments != nil {
+            Button(action: presentAttachmentPicker) { plusIcon }
+                .buttonStyle(.plain)
+                .help("Add files or folders")
+                .accessibilityLabel("Add attachments")
+                .accessibilityIdentifier("agent-composer-add-attachment")
+        }
+    }
+
+    private var plusIcon: some View {
+        Image(systemName: "plus")
+            .font(.system(size: 15))
+            .foregroundStyle(theme.accent)
+            .frame(width: 32, height: 32)
+            .contentShape(.circle)
     }
 
     // MARK: - Completions
@@ -345,23 +390,7 @@ public struct AgentComposer<Accessories: View>: View {
                     .padding(.leading, 5)
                     .padding(.trailing, 8)
                     .padding(.vertical, 4)
-                    // Glass, like the field it sits on — but tinted and edged,
-                    // which untinted glass here cannot be. The chip rests on the
-                    // composer's own glass, so it has nothing but glass to
-                    // refract: plain `.regular` samples a backdrop identical to
-                    // its surroundings and vanishes. The tint gives it a body of
-                    // its own and the hairline gives it a rim, the same pairing
-                    // the field uses one layer down.
-                    //
-                    // No GlassEffectContainer around the row, tempting as the
-                    // cross-chip blending is: the container is opaque to
-                    // ViewInspector, and the remove button inside it stops being
-                    // reachable from the attachment tests.
-                    #if os(visionOS)
-                    .background(.regularMaterial, in: .capsule)
-                    #else
-                    .glassEffect(.regular.tint(theme.toolChrome.opacity(0.8)), in: .capsule)
-                    #endif
+                    .background(theme.background, in: .capsule)
                     .overlay {
                         Capsule().strokeBorder(theme.toolBorder, lineWidth: 1)
                     }
@@ -376,30 +405,36 @@ public struct AgentComposer<Accessories: View>: View {
     // MARK: - Action button
 
     @ViewBuilder
-    private var actionButton: some View {
+    private var actionButtons: some View {
+        if !isStreaming || canSend {
+            Button(action: submit) {
+                Image(systemName: "arrow.up")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(canSend ? theme.onAccent : theme.secondaryText)
+                    .frame(width: 32, height: 32)
+                    .background(canSend ? theme.accent : theme.toolBorder, in: .circle)
+            }
+            .buttonStyle(.plain)
+            .disabled(!canSend)
+            .help(isStreaming ? "Queue message" : "Send")
+            .accessibilityLabel(isStreaming ? "Queue message" : "Send")
+            .accessibilityIdentifier("agent-composer-send")
+            #if os(macOS)
+            .keyboardShortcut(.return, modifiers: .command)
+            #endif
+        }
         if isStreaming {
             Button(action: onStop) {
                 Image(systemName: "stop.fill")
                     .font(.system(size: 12, weight: .bold))
-                    .foregroundStyle(.white)
-                    .frame(width: 26, height: 26)
-                    .background(theme.danger, in: .circle)
+                    .foregroundStyle(theme.onAccent)
+                    .frame(width: 32, height: 32)
+                    .background(theme.accent, in: .circle)
             }
             .buttonStyle(.plain)
             .help("Stop")
+            .accessibilityLabel("Stop")
             .accessibilityIdentifier("agent-composer-stop")
-        } else {
-            Button(action: submit) {
-                Image(systemName: "arrow.up")
-                    .font(.system(size: 12, weight: .bold))
-                    .foregroundStyle(.white)
-                    .frame(width: 26, height: 26)
-                    .background(canSend ? theme.accent : theme.secondaryText.opacity(0.4), in: .circle)
-            }
-            .buttonStyle(.plain)
-            .disabled(!canSend)
-            .help("Send")
-            .accessibilityIdentifier("agent-composer-send")
         }
     }
 
@@ -548,6 +583,7 @@ public struct AgentComposer<Accessories: View>: View {
 public extension AgentComposer where Accessories == EmptyView {
     init(
         text: Binding<String>,
+        agent: Agent? = nil,
         attachments: [AgentAttachment] = [],
         isStreaming: Bool = false,
         placeholder: String = "Message the agent…",
@@ -565,6 +601,7 @@ public extension AgentComposer where Accessories == EmptyView {
     ) {
         self.init(
             text: text,
+            agent: agent,
             attachments: attachments,
             isStreaming: isStreaming,
             placeholder: placeholder,

@@ -155,7 +155,8 @@ public enum AgentEvent: Sendable {
     case textDelta(String)
     case thinkingDelta(String)
     case toolCallStarted(id: String, name: String)
-    /// Complete, parsed input — emitted exactly once per tool call.
+    /// Complete, parsed input. A later snapshot with the same ID replaces
+    /// this input when a provider supplies a diff at completion.
     ///
     /// Clients whose wire format streams partial argument JSON (only Claude, via
     /// `input_json_delta`) accumulate it internally and emit only this. No UI can
