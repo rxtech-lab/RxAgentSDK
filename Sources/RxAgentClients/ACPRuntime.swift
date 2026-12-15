@@ -163,10 +163,17 @@ actor ACPRuntime {
 
         let supportsHTTP = Self.supports(transport: "http", in: initResult)
         let supportsSSE = Self.supports(transport: "sse", in: initResult)
-        let supportsLoadSession = initResult["agentCapabilities"]?["loadSession"]?.boolValue == true
+        let capabilities = initResult["agentCapabilities"]
+        let restoreMethod: String? = if capabilities?["sessionCapabilities"]?["resume"]?.objectValue != nil {
+            "session/resume"
+        } else if capabilities?["loadSession"]?.boolValue == true {
+            "session/load"
+        } else {
+            nil
+        }
 
         do {
-            // 2. session/load (when resuming on a capable agent) or session/new
+            // Restore an existing session when supported, or create a new session.
             let mcpServers = MCPConfigRenderer.acpServers(
                 servers: request.mcpServers,
                 toolServer: request.toolServer,
@@ -177,27 +184,31 @@ actor ACPRuntime {
             let newResult: JSONValue
             let agentSessionID: String
 
-            if let resumeID = request.resumeSessionID, !resumeID.isEmpty, supportsLoadSession {
-                let loadParams = JSONValue.object([
+            if let resumeID = request.resumeSessionID, !resumeID.isEmpty, let restoreMethod {
+                let restoreParams = JSONValue.object([
                     "sessionId": .string(resumeID),
                     "cwd": .string(request.workingDirectory.path),
                     "mcpServers": .array(mcpServers),
                 ])
                 do {
-                    newResult = try await connection.request("session/load", params: loadParams)
-                    agentSessionID = newResult["sessionId"]?.stringValue ?? resumeID
-                    loadedExisting = true
-                } catch let error as JSONRPCConnection.JSONRPCError where error.code == -32000 {
-                    guard let method = client.authenticationMethodID,
-                          ACPAuthMethod.parse(initializeResult: initResult).contains(where: {
-                              $0.id == method && $0.kind == .agent
-                          })
-                    else { throw AgentError.agentReported("Sign in to \(client.displayName) before starting a chat.") }
-                    try await connection.request("authenticate", params: .object(["methodId": .string(method)]))
-                    newResult = try await connection.request("session/load", params: loadParams)
-                    agentSessionID = newResult["sessionId"]?.stringValue ?? resumeID
-                    loadedExisting = true
+                    do {
+                        newResult = try await connection.request(restoreMethod, params: restoreParams)
+                    } catch let error as JSONRPCConnection.JSONRPCError where error.code == -32000 {
+                        guard let method = client.authenticationMethodID,
+                              ACPAuthMethod.parse(initializeResult: initResult).contains(where: {
+                                  $0.id == method && $0.kind == .agent
+                              })
+                        else { throw AgentError.agentReported("Sign in to \(client.displayName) before starting a chat.") }
+                        try await connection.request("authenticate", params: .object(["methodId": .string(method)]))
+                        newResult = try await connection.request(restoreMethod, params: restoreParams)
+                    }
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    throw AgentError.acpSessionRestoreFailed(sessionID: resumeID, message: String(describing: error))
                 }
+                agentSessionID = newResult["sessionId"]?.stringValue ?? resumeID
+                loadedExisting = true
             } else {
                 let params = JSONValue.object([
                     "cwd": .string(request.workingDirectory.path),
@@ -351,8 +362,9 @@ actor ACPRuntime {
                     entry.modeSelection?.currentModeId = reportedId
                 }
                 if requested == .default {
-                    throw AgentError.agentReported(
-                        "\(entry.clientDisplayName) remained in \(reportedId) mode instead of switching to \(target)."
+                    throw AgentError.acpManualModeSwitchFailed(
+                        previousModeID: reportedId,
+                        message: "\(entry.clientDisplayName) remained in \(reportedId) mode instead of switching to \(target)."
                     )
                 }
                 return
@@ -370,8 +382,9 @@ actor ACPRuntime {
             // Never silently run in a more permissive mode when the user asked
             // for manual approval and the agent wasn't already on baseline.
             if requested == .default, previousModeId != target {
-                throw AgentError.agentReported(
-                    "Could not confirm manual approval mode on \(entry.clientDisplayName): \(error)"
+                throw AgentError.acpManualModeSwitchFailed(
+                    previousModeID: previousModeId,
+                    message: "Could not confirm manual approval mode on \(entry.clientDisplayName): \(error)"
                 )
             }
         }

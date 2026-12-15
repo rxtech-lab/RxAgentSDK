@@ -66,7 +66,19 @@ public enum ProcessSpawner {
             throw ProcessSpawnError.spawnFailed("posix_spawnattr_init failed")
         }
         defer { posix_spawnattr_destroy(&attributes) }
-        _ = posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETSID))
+        // Swift worker threads block signals including SIGCHLD. Inheriting that
+        // mask leaves Codex and its MCP helpers waiting for exited children.
+        var childMask = sigset_t()
+        sigemptyset(&childMask)
+        let maskResult = posix_spawnattr_setsigmask(&attributes, &childMask)
+        guard maskResult == 0 else {
+            throw ProcessSpawnError.spawnFailed("posix_spawnattr_setsigmask failed (\(maskResult))")
+        }
+        let flags = Int16(POSIX_SPAWN_SETSID) | Int16(POSIX_SPAWN_SETSIGMASK)
+        let flagsResult = posix_spawnattr_setflags(&attributes, flags)
+        guard flagsResult == 0 else {
+            throw ProcessSpawnError.spawnFailed("posix_spawnattr_setflags failed (\(flagsResult))")
+        }
 
         var argv: [UnsafeMutablePointer<CChar>?] = ([executable] + arguments).map { strdup($0) }
         argv.append(nil)

@@ -6,6 +6,34 @@ import Testing
 @Suite("ManagedProcess")
 struct ManagedProcessTests {
 
+    @Test("Agent children start with SIGCHLD unblocked even on a masked worker")
+    func childSignalMask() async throws {
+        // Keep mask changes on one thread, with no suspension until restored.
+        let process = try { () throws -> ManagedProcess in
+            var blocked = sigset_t()
+            sigemptyset(&blocked)
+            sigaddset(&blocked, SIGCHLD)
+            var previous = sigset_t()
+            try #require(pthread_sigmask(SIG_BLOCK, &blocked, &previous) == 0)
+            defer { pthread_sigmask(SIG_SETMASK, &previous, nil) }
+
+            let process = try ManagedProcess.launch(
+                executable: "/usr/bin/python3",
+                arguments: ["-I", "-c", """
+                    import signal, sys
+                    sys.exit(int(signal.SIGCHLD in signal.pthread_sigmask(signal.SIG_BLOCK, [])))
+                    """],
+                environment: ProcessInfo.processInfo.environment,
+                workingDirectory: FileManager.default.temporaryDirectory.path
+            )
+            var current = sigset_t()
+            #expect(pthread_sigmask(SIG_SETMASK, nil, &current) == 0)
+            #expect(sigismember(&current, SIGCHLD) == 1)
+            return process
+        }()
+        #expect(await process.waitForExit() == 0)
+    }
+
     @Test("Spawns, streams stdout lines, and exits")
     func spawnAndRead() async throws {
         let process = try ManagedProcess.launch(
