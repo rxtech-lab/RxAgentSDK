@@ -49,6 +49,47 @@ struct ClientSettingsTests {
         #expect(try model.configuredACPClients().map(\.displayName) == ["Google Antigravity", "OpenCode"])
     }
 
+    @Test func cancelledLoginProbePreservesLastKnownAccount() async throws {
+        let manager = model()
+        let directory = manager.store.file.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let binary = directory.appending(path: "codex")
+        let marker = directory.appending(path: "codex.started")
+        try """
+        #!/bin/sh
+        case "$*" in
+          --version) echo 'codex-cli 0.100.0' ;;
+          'login status')
+            if [ -f "$0.started" ]; then exit 1; fi
+            : > "$0.started"
+            exec /bin/sleep 10 ;;
+          *) exit 2 ;;
+        esac
+        """.write(to: binary, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: binary.path)
+
+        let previous = manager.nativeInstallation(for: .codex)
+        manager.accountIdentities["codex"] = "work@example.com"
+        let probe = Task { await manager.discover(.codex, binaryPath: binary.path) }
+        defer { probe.cancel() }
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !FileManager.default.fileExists(atPath: marker.path), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try #require(FileManager.default.fileExists(atPath: marker.path))
+        probe.cancel()
+        await probe.value
+        #expect(manager.nativeInstallation(for: .codex) == previous)
+        #expect(manager.readiness(for: .codex).state == .ready)
+        #expect(manager.activeAccountIdentity(for: .codex) == "work@example.com")
+
+        // A completed negative result must still invalidate the previous login.
+        await manager.discover(.codex, binaryPath: binary.path)
+        #expect(manager.readiness(for: .codex).state == .authRequired)
+        #expect(manager.activeAccountIdentity(for: .codex) == nil)
+    }
+
     @Test func signInRequiresNoDefaultLoginAndNoSavedAccount() {
         let manager = model()
         #expect(!manager.shouldOfferSignIn(for: manager.runtimes[1]))
