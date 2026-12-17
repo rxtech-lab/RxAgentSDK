@@ -302,7 +302,7 @@ public final class AgentClientManager {
     /// Reads local versions and account status without launching third-party
     /// ACP commands. Contacting release servers is optional.
     public func refresh(checkUpdates: Bool = true, force: Bool = false) async {
-        guard !refreshing else { return }
+        guard !refreshing, !Task.isCancelled else { return }
         refreshing = true
         defer { refreshing = false }
         await AgentRuntimeInstaller.shared.recoverInterruptedInstallations()
@@ -315,8 +315,9 @@ public final class AgentClientManager {
         async let codex: Void = discover(.codex)
         async let agy: Void = discoverAntigravity()
         _ = await (claude, codex, agy)
-        loaded = !Task.isCancelled
-        guard loaded, checkUpdates else { return }
+        guard !Task.isCancelled else { return }
+        loaded = true
+        guard checkUpdates else { return }
         await withTaskGroup(of: Void.self) { group in
             for row in runtimes where row.isInstalled {
                 group.addTask { [weak self] in try? await self?.check(row, force: force) }
@@ -325,23 +326,18 @@ public final class AgentClientManager {
         }
     }
 
-    func discover(_ runtime: NativeRuntime) async {
-        let cli = NativeAgentRuntime(runtime)
+    func discover(_ runtime: NativeRuntime, binaryPath: String? = nil) async {
+        let cli = NativeAgentRuntime(runtime, binaryPath: binaryPath)
         let result = await cli.discover()
+        guard !Task.isCancelled else { return }
+        // A cancelled CLI command can report a negative login. Publish the
+        // installation and default account together only after the probe finishes.
+        let identity = result == nil ? nil : await cli.accountIdentity()
+        guard !Task.isCancelled else { return }
         native[runtime] = result
-        if result != nil {
-            let identity = await cli.accountIdentity()
-            if identity.isSignedIn {
-                signedIn.insert(runtime.rawValue)
-                if let id = identity.identifier {
-                    accountIdentities[runtime.rawValue] = id
-                } else {
-                    accountIdentities.removeValue(forKey: runtime.rawValue)
-                }
-            } else {
-                signedIn.remove(runtime.rawValue)
-                accountIdentities.removeValue(forKey: runtime.rawValue)
-            }
+        if let identity, identity.isSignedIn {
+            signedIn.insert(runtime.rawValue)
+            accountIdentities[runtime.rawValue] = identity.identifier
         } else {
             signedIn.remove(runtime.rawValue)
             accountIdentities.removeValue(forKey: runtime.rawValue)
@@ -364,14 +360,21 @@ public final class AgentClientManager {
     }
 
     func discoverAntigravity() async {
-        let previous = antigravity
-        antigravity = await AntigravityRuntime.shared.discoverOfficialCLI()
-        if previous != antigravity { revision += 1 }
+        let installation = await AntigravityRuntime.shared.discoverOfficialCLI()
+        guard !Task.isCancelled else { return }
+        let status: AntigravityAccountStatus?
+        if let installation {
+            status = await AntigravityRuntime.shared.accountStatus(for: installation)
+        } else {
+            status = nil
+        }
+        guard !Task.isCancelled else { return }
+        if antigravity != installation { revision += 1 }
+        antigravity = installation
         signedIn.remove("agy")
         accountIdentities.removeValue(forKey: "agy")
         environmentOnly = false
-        guard let antigravity else { return }
-        let status = await AntigravityRuntime.shared.accountStatus(for: antigravity)
+        guard let status else { return }
         if status.isSignedInWithGoogle {
             signedIn.insert("agy")
             if let email = status.accountEmail ?? status.accountLabel {
