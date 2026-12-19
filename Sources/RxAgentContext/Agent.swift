@@ -60,7 +60,8 @@ public final class Agent {
         didSet {
             guard model != oldValue else { return }
             fastMode = nil
-            availableReasoningLevels = []
+            guard !suppressingModelRefresh else { return }
+            availableReasoningLevels = selectedModelOption?.reasoningLevels ?? []
             Task { await refreshAvailableReasoningLevels() }
         }
     }
@@ -132,13 +133,23 @@ public final class Agent {
     /// Set when the last turn failed, for surfacing in UI.
     public private(set) var lastError: AgentError?
     public private(set) var availableModels: [AgentModelOption] = []
+    /// Cached model catalogues keyed by client id, for pickers that list every
+    /// configured client's models in one view.
+    public private(set) var availableModelsByClient: [AgentClientID: [AgentModelOption]] = [:]
     /// What the active client will accept for ``effort``, ascending. Empty when
     /// it has no reasoning dial — UI should offer no picker at all then.
     public private(set) var availableReasoningLevels: [AgentReasoningOption] = []
 
+    /// The ``AgentModelOption`` matching ``model`` for the active client, if known.
+    public var selectedModelOption: AgentModelOption? {
+        guard let model else { return nil }
+        return availableModels.first { $0.id == model }
+    }
+
     @ObservationIgnored private var currentTurn: Task<Void, Never>?
     @ObservationIgnored private var currentTurnID: UUID?
     @ObservationIgnored private var clientRevision = 0
+    @ObservationIgnored private var suppressingModelRefresh = false
     /// The previous turn's client-side teardown, still in flight after a stop.
     ///
     /// ``stop()`` flips the phase to idle at once so the UI answers, but the
@@ -208,6 +219,7 @@ public final class Agent {
         }
         clientRevision += 1
         clients = replacements
+        availableModelsByClient = [:]
         if !replacements.contains(where: { $0.id == activeClientID }) {
             select(first.id)
         } else if activeScope != activeClient.sessionScope {
@@ -222,13 +234,33 @@ public final class Agent {
 
     public func select(_ clientID: AgentClientID) {
         guard clients.contains(where: { $0.id == clientID }) else { return }
-        model = nil
         activeClientID = clientID
         effort = nil
         fastMode = nil
-        // The new client's options can take time to discover.
-        availableModels = []
+        availableModels = availableModelsByClient[clientID] ?? []
+        suppressingModelRefresh = true
+        model = nil
+        suppressingModelRefresh = false
         availableReasoningLevels = []
+        Task { await refreshClientOptions() }
+    }
+
+    /// Switches to `clientID` and applies `selectedModel` in one step so pickers
+    /// listing models across multiple clients do not clear the chosen model.
+    public func select(_ clientID: AgentClientID, model selectedModel: String?) {
+        guard clients.contains(where: { $0.id == clientID }) else { return }
+        if clientID == activeClientID {
+            model = selectedModel
+            return
+        }
+        activeClientID = clientID
+        effort = nil
+        fastMode = nil
+        availableModels = availableModelsByClient[clientID] ?? []
+        suppressingModelRefresh = true
+        model = selectedModel
+        suppressingModelRefresh = false
+        availableReasoningLevels = selectedModelOption?.reasoningLevels ?? []
         Task { await refreshClientOptions() }
     }
 
@@ -239,8 +271,38 @@ public final class Agent {
         let models = await activeClient.availableModels(workingDirectory: directory)
         guard directory == workingDirectory else { return }
         // The user may have switched clients while this one was answering.
-        guard clientID == activeClientID, revision == clientRevision else { return }
-        availableModels = models
+        guard revision == clientRevision else { return }
+        availableModelsByClient[clientID] = models
+        if clientID == activeClientID {
+            availableModels = models
+        }
+    }
+
+    /// Refreshes ``availableModelsByClient`` for every configured client.
+    public func refreshAllClientModels() async {
+        let revision = clientRevision
+        let directory = workingDirectory
+        let snapshot = clients
+        let discovered = await withTaskGroup(of: (AgentClientID, [AgentModelOption]).self) { group in
+            for client in snapshot {
+                group.addTask {
+                    let models = await client.availableModels(workingDirectory: directory)
+                    return (client.id, models)
+                }
+            }
+            var result: [AgentClientID: [AgentModelOption]] = [:]
+            for await (id, models) in group {
+                result[id] = models
+            }
+            return result
+        }
+        guard !Task.isCancelled, revision == clientRevision, directory == workingDirectory else { return }
+        for (id, models) in discovered {
+            availableModelsByClient[id] = models
+        }
+        if let active = discovered[activeClientID] {
+            availableModels = active
+        }
     }
 
     public func refreshAvailableReasoningLevels() async {

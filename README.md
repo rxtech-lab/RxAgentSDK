@@ -2,6 +2,16 @@
 
 A Swift SDK for driving agents behind one API, with SwiftUI views for the chat surface.
 
+![Welcome composer and workspace controls](docs/example-app/example.png)
+
+| Chat | Client Settings |
+| --- | --- |
+| ![Active chat with grouped tool calls and diffs](docs/example-app/chat.png) | ![Agent client and account settings](docs/example-app/clients.png) |
+
+| Thinking Level & Fast Mode | Multi-Provider Model Picker |
+| --- | --- |
+| ![Model picker popover with thinking level slider and account chip](docs/example-app/model-picker.png) | ![Grouped model list across providers](docs/example-app/model-list.png) |
+
 Two families of agent, same `AgentClient` protocol and the same event stream:
 
 - **Coding-agent CLIs** — **Claude Code**, **OpenAI Codex**, and any **ACP** agent.
@@ -521,16 +531,20 @@ conversation. Set it only when the transcript wants a different ground from the 
 the surface.
 
 The built-in composer centers itself below the project name in an empty thread.
-After the first message it moves to the bottom. The model menu lists clients and
-the active client's models. **Thinking** appears when the client offers reasoning
-levels. Use **+** to attach files or toggle Plan Mode on supported clients.
-The footer shows the working directory, context usage when reported, and
-the permission mode for the next turn. To add a branch and a folder chooser,
-supply them from the host.
+After the first message it moves to the bottom. The unified model pill opens a
+popover with the thinking-level slider, Fast mode toggle (when supported by the
+selected model), and a grouped **Select model** list spanning every configured
+client. On macOS, attach `.agentClientAccounts(manager:)` (or supply a custom
+`.agentModelPickerHeader`) to display the active client's account switcher chip
+at the top of the popover. Use **+** to attach files or toggle Plan Mode on
+supported clients. The footer shows the working directory, context usage when
+reported, and the permission mode for the next turn. To add a branch and a folder
+chooser, supply them from the host.
 
 ```swift
 AgentChatView(agent: agent)
     .agentWorkspace(branch: currentBranch) { isChoosingDirectory = true }
+    .agentClientAccounts(manager: clientManager)
 ```
 
 The [macOS example](example/example/ContentView.swift) refreshes the branch

@@ -313,4 +313,47 @@ struct AgentTests {
 
         #expect(!agent.renderContextText(for: agent.activeClient).contains("Conversation so far"))
     }
+
+    @Test("refreshAllClientModels populates catalogs for every client and select(_:model:) switches atomically")
+    func multiClientModelSelection() async {
+        let first = PreviewAgentClient(
+            id: "first",
+            displayName: "First",
+            deltaInterval: .zero,
+            models: [
+                AgentModelOption(id: "m1", displayName: "Model One", fastModeDefault: true),
+            ],
+            reasoningLevels: .claudeCodeEfforts
+        )
+        let second = PreviewAgentClient(
+            id: "second",
+            displayName: "Second",
+            deltaInterval: .zero,
+            models: [
+                AgentModelOption(
+                    id: "m2",
+                    displayName: "Model Two",
+                    reasoningLevels: .codexEfforts,
+                    fastModeDefault: false
+                ),
+            ],
+            reasoningLevels: .codexEfforts
+        )
+        let agent = makeAgent(clients: [first, second])
+        await agent.refreshAllClientModels()
+
+        #expect(agent.availableModelsByClient["first"]?.map(\.id) == ["m1"])
+        #expect(agent.availableModelsByClient["second"]?.map(\.id) == ["m2"])
+
+        agent.effort = "high"
+        agent.fastMode = true
+        agent.select("second", model: "m2")
+
+        #expect(agent.activeClientID == "second")
+        #expect(agent.model == "m2")
+        #expect(agent.selectedModelOption?.displayName == "Model Two")
+        #expect(agent.effort == nil)
+        #expect(agent.fastMode == nil)
+        #expect(agent.availableReasoningLevels == .codexEfforts)
+    }
 }

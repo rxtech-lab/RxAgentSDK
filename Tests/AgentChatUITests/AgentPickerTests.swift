@@ -1,3 +1,4 @@
+import RxAgentContext
 import RxAgentCore
 import SwiftUI
 import Testing
@@ -241,5 +242,105 @@ struct DescribedLevelTests {
         #expect(levels.map(\.displayName) == ["Low", "Extra High", "Ultra"])
         #expect(levels[1].levelDescription != nil)
         #expect(levels[2].levelDescription == nil)
+    }
+}
+
+@MainActor
+@Suite("Composer model picker")
+struct ComposerModelPickerTests {
+
+    @Test("Unified pill shows client, selected model, and reasoning level")
+    func pillShowsModelAndLevel() async throws {
+        let claude = PreviewAgentClient(
+            id: .claudeCode,
+            displayName: "Claude Code",
+            models: [
+                AgentModelOption(
+                    id: "sonnet",
+                    displayName: "Sonnet 4.6",
+                    reasoningLevels: .claudeCodeEfforts,
+                    fastModeDefault: true
+                ),
+            ],
+            reasoningLevels: .claudeCodeEfforts
+        )
+        let codex = PreviewAgentClient(
+            id: .codex,
+            displayName: "Codex",
+            models: [AgentModelOption(id: "gpt-5", displayName: "GPT-5")],
+            reasoningLevels: .codexEfforts
+        )
+        let agent = Agent(clients: [claude, codex])
+        await agent.refreshAllClientModels()
+        agent.model = "sonnet"
+        agent.effort = "high"
+        await agent.refreshAvailableReasoningLevels()
+
+        let picker = AgentComposerModelPicker(agent: agent)
+        let texts = try picker.inspect().find(ViewType.Button.self)
+            .labelView()
+            .findAll(ViewType.Text.self)
+            .map { try $0.string() }
+        #expect(texts == ["Claude Code · Sonnet 4.6", "High"])
+    }
+
+    @Test("Thinking level view toggles Fast mode, resets effort, and navigates to model list")
+    func thinkingLevelViewActions() throws {
+        var effort: String? = "high"
+        var fast = false
+        var openedModels = false
+
+        let view = AgentThinkingLevelPicker(
+            modelTitle: "Google Antigravity · Gemini Neon",
+            levels: .claudeCodeEfforts,
+            selection: Binding(get: { effort }, set: { effort = $0 }),
+            speed: Binding(get: { fast }, set: { fast = $0 }),
+            defaultTitle: "Default",
+            chooseModel: { openedModels = true }
+        )
+
+        let buttons = try view.inspect().findAll(ViewType.Button.self)
+        // Leading fast mode toggle, trailing reset button, and choose model row.
+        #expect(buttons.count == 3)
+        try buttons[0].tap()
+        #expect(fast == true)
+        try buttons[1].tap()
+        #expect(effort == nil)
+        try buttons[2].tap()
+        #expect(openedModels == true)
+    }
+
+    @Test("Model list groups models across clients and invokes selection callback")
+    func modelListSelectsAcrossClients() async throws {
+        let first = PreviewAgentClient(
+            id: .codex,
+            displayName: "Codex",
+            models: [AgentModelOption(id: "gpt-5", displayName: "GPT-5")],
+            reasoningLevels: .codexEfforts
+        )
+        let second = PreviewAgentClient(
+            id: .antigravity,
+            displayName: "Google Antigravity",
+            models: [AgentModelOption(id: "gemini-neon", displayName: "Gemini Neon")],
+            reasoningLevels: .claudeCodeEfforts
+        )
+        let agent = Agent(clients: [first, second])
+        await agent.refreshAllClientModels()
+        agent.model = "gpt-5"
+
+        var selected: (AgentClientID, String?)?
+        let list = AgentComposerModelList(
+            agent: agent,
+            canGoBack: true,
+            goBack: {},
+            onSelect: { clientID, modelID, _ in selected = (clientID, modelID) }
+        )
+
+        let buttons = try list.inspect().findAll(ViewType.Button.self)
+        // Back button + GPT-5 + Gemini Neon.
+        #expect(buttons.count == 3)
+        try buttons[2].tap()
+        #expect(selected?.0 == .antigravity)
+        #expect(selected?.1 == "gemini-neon")
     }
 }

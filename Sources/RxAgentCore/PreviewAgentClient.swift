@@ -158,6 +158,7 @@ public struct PreviewAgentClient: AgentClient {
 
     private let script: AgentEventScript
     private let deltaInterval: Duration
+    private let models: [AgentModelOption]
     private let reasoningLevels: [AgentReasoningOption]
 
     public init(
@@ -167,6 +168,10 @@ public struct PreviewAgentClient: AgentClient {
         capabilities: AgentCapabilities = .claudeCodeDefaults,
         script: AgentEventScript = .simpleAnswer,
         deltaInterval: Duration = .milliseconds(12),
+        models: [AgentModelOption] = [
+            AgentModelOption(id: "preview-fast", displayName: "Preview Fast"),
+            AgentModelOption(id: "preview-deep", displayName: "Preview Deep"),
+        ],
         reasoningLevels: [AgentReasoningOption] = .claudeCodeEfforts
     ) {
         self.id = id
@@ -175,20 +180,27 @@ public struct PreviewAgentClient: AgentClient {
         self.capabilities = capabilities
         self.script = script
         self.deltaInterval = deltaInterval
+        self.models = models
         self.reasoningLevels = reasoningLevels
     }
 
     public func isAvailable() async -> Bool { true }
 
     public func availableModels() async -> [AgentModelOption] {
-        [
-            AgentModelOption(id: "preview-fast", displayName: "Preview Fast"),
-            AgentModelOption(id: "preview-deep", displayName: "Preview Deep"),
-        ]
+        models
     }
 
     public func availableReasoningLevels() async -> [AgentReasoningOption] {
         reasoningLevels
+    }
+
+    public func availableReasoningLevels(model: String?, workingDirectory: URL) async -> [AgentReasoningOption] {
+        if let model,
+           let option = models.first(where: { $0.id == model }),
+           let modelLevels = option.reasoningLevels {
+            return modelLevels
+        }
+        return reasoningLevels
     }
 
     public func send(_ request: AgentSendRequest) -> AsyncStream<AgentEvent> {

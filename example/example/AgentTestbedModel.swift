@@ -68,7 +68,15 @@ final class AgentTestbedModel {
     private var appliedClientRevision: Int?
     private(set) var discoveringClients = false
     var usesManagedClients: Bool {
-        !Self.usesPreviewClient && !Self.usesQwenClient && !Self.usesQwenCodeClient
+        !Self.usesPreviewClient && !Self.usesShowcaseMode && !Self.usesQwenClient && !Self.usesQwenCodeClient
+    }
+
+    var usesShowcaseMode: Bool {
+        Self.usesShowcaseMode
+    }
+
+    var showsClientSettingsButton: Bool {
+        usesManagedClients || usesShowcaseMode
     }
     let permissions = InteractivePermissionCoordinator()
     let noteSink = NoteSink()
@@ -84,6 +92,12 @@ final class AgentTestbedModel {
     /// deterministically — and how you can try the SDK with nothing installed.
     static var usesPreviewClient: Bool {
         UserDefaults.standard.bool(forKey: "RXAgentPreviewClient")
+    }
+
+    /// Runs an offline multi-client showcase with isolated sample settings data
+    /// for demos and documentation screenshots (`-RXAgentShowcase YES`).
+    static var usesShowcaseMode: Bool {
+        UserDefaults.standard.bool(forKey: "RXAgentShowcase")
     }
 
     /// Enables a real DashScope-backed Qwen client for smoke testing. The API
@@ -121,15 +135,98 @@ final class AgentTestbedModel {
     }
 
     init() {
-        let manager = AgentClientManager()
+        let manager = Self.usesShowcaseMode ? AgentClientManager.preview() : AgentClientManager()
         clientManager = manager
-        let previewDirectory = Self.usesPreviewClient
+        let previewDirectory = (Self.usesPreviewClient || Self.usesShowcaseMode)
             ? ProcessInfo.processInfo.environment["RXAGENT_PREVIEW_DIRECTORY"] : nil
         let workingDirectory = URL(filePath: previewDirectory ?? FileManager.default.currentDirectoryPath)
         let sink = noteSink
 
         let clients: [any AgentClient]
-        if Self.usesQwenCodeClient {
+        if Self.usesShowcaseMode {
+            let antigravityLevels: [AgentReasoningOption] = [
+                AgentReasoningOption(id: "low", displayName: "Low", levelDescription: "Quick, lightweight responses."),
+                AgentReasoningOption(id: "medium", displayName: "Medium", levelDescription: "Balanced speed and reasoning."),
+                AgentReasoningOption(id: "high", displayName: "High", levelDescription: "Deep multi-step reasoning."),
+                AgentReasoningOption(id: "xhigh", displayName: "Extra High", levelDescription: "Maximum reasoning depth."),
+            ]
+            clients = [
+                PreviewAgentClient(
+                    id: .claudeCode,
+                    displayName: "Claude Code",
+                    provider: .claudeCode,
+                    script: .toolUse,
+                    models: [
+                        AgentModelOption(
+                            id: "opus-4-6",
+                            displayName: "Opus 4.6",
+                            modelDescription: "Most capable model for complex coding tasks.",
+                            reasoningLevels: .claudeCodeEfforts,
+                            fastModeDefault: false
+                        ),
+                        AgentModelOption(
+                            id: "sonnet-4-6",
+                            displayName: "Sonnet 4.6",
+                            modelDescription: "Balanced speed and intelligence for everyday work.",
+                            reasoningLevels: .claudeCodeEfforts,
+                            fastModeDefault: false
+                        ),
+                        AgentModelOption(
+                            id: "haiku-4-5",
+                            displayName: "Haiku 4.5",
+                            modelDescription: "Fastest model for quick edits and lookups.",
+                            reasoningLevels: .claudeCodeEfforts,
+                            fastModeDefault: true
+                        ),
+                    ],
+                    reasoningLevels: .claudeCodeEfforts
+                ),
+                PreviewAgentClient(
+                    id: .codex,
+                    displayName: "Codex",
+                    provider: .codex,
+                    script: .simpleAnswer,
+                    models: [
+                        AgentModelOption(
+                            id: "gpt-5.4",
+                            displayName: "GPT-5.4",
+                            modelDescription: "Flagship Codex coding model.",
+                            reasoningLevels: .codexEfforts,
+                            fastModeDefault: false
+                        ),
+                        AgentModelOption(
+                            id: "gpt-5.4-mini",
+                            displayName: "GPT-5.4 Mini",
+                            modelDescription: "Lightweight, low-latency Codex model.",
+                            reasoningLevels: .codexEfforts,
+                            fastModeDefault: true
+                        ),
+                    ],
+                    reasoningLevels: .codexEfforts
+                ),
+                PreviewAgentClient(
+                    id: .antigravity,
+                    displayName: "Google Antigravity",
+                    provider: .acp,
+                    script: .simpleAnswer,
+                    models: [
+                        AgentModelOption(
+                            id: "gemini-3.1-pro",
+                            displayName: "Gemini 3.1 Pro",
+                            modelDescription: "Advanced reasoning and coding via Antigravity.",
+                            reasoningLevels: antigravityLevels
+                        ),
+                        AgentModelOption(
+                            id: "gemini-3.1-flash",
+                            displayName: "Gemini 3.1 Flash",
+                            modelDescription: "Low-latency interactive coding.",
+                            reasoningLevels: Array(antigravityLevels.prefix(3))
+                        ),
+                    ],
+                    reasoningLevels: antigravityLevels
+                ),
+            ]
+        } else if Self.usesQwenCodeClient {
             do {
                 let qwenCode = try QwenCodeFactory().makeClient(
                     configuration: AgentClientConfiguration(clientID: .qwenCode)
@@ -162,10 +259,47 @@ final class AgentTestbedModel {
         } else if Self.usesPreviewClient {
             clients = [
                 PreviewAgentClient(
-                    id: "preview-answer", displayName: "Preview", script: .simpleAnswer
+                    id: "preview-answer",
+                    displayName: "Preview",
+                    script: .simpleAnswer,
+                    models: [
+                        AgentModelOption(
+                            id: "preview-fast",
+                            displayName: "Preview Fast",
+                            modelDescription: "Quick answers for everyday questions.",
+                            reasoningLevels: .claudeCodeEfforts,
+                            fastModeDefault: true
+                        ),
+                        AgentModelOption(
+                            id: "preview-deep",
+                            displayName: "Preview Deep",
+                            modelDescription: "Deeper reasoning for multi-step work.",
+                            reasoningLevels: .claudeCodeEfforts,
+                            fastModeDefault: false
+                        ),
+                    ]
                 ),
                 PreviewAgentClient(
-                    id: "preview-tools", displayName: "Preview (tools)", script: .toolUse
+                    id: "preview-tools",
+                    displayName: "Preview (tools)",
+                    script: .toolUse,
+                    models: [
+                        AgentModelOption(
+                            id: "preview-tools-fast",
+                            displayName: "Preview Fast",
+                            modelDescription: "Fast tool-calling agent.",
+                            reasoningLevels: .codexEfforts,
+                            fastModeDefault: true
+                        ),
+                        AgentModelOption(
+                            id: "preview-tools-deep",
+                            displayName: "Preview Deep",
+                            modelDescription: "Thorough tool-calling agent.",
+                            reasoningLevels: .codexEfforts,
+                            fastModeDefault: false
+                        ),
+                    ],
+                    reasoningLevels: .codexEfforts
                 ),
             ]
         } else {
@@ -198,8 +332,14 @@ final class AgentTestbedModel {
                 "The `word_count` and `record_note` tools are provided by the host app."
             },
             workingDirectory: workingDirectory,
-            permissions: ReadOnlyAutoApprovePermissions(fallback: permissions)
+            permissions: ReadOnlyAutoApprovePermissions(fallback: permissions),
+            permissionMode: Self.usesShowcaseMode ? .auto : .default,
+            model: Self.usesShowcaseMode ? "opus-4-6" : nil
         )
+
+        if Self.usesShowcaseMode {
+            agent.effort = "high"
+        }
 
         agent.onEvent = { [weak self] event in
             self?.log(event)
@@ -343,6 +483,7 @@ final class AgentTestbedModel {
         case .modelsDiscovered(let models): "modelsDiscovered \(models.count)"
         case .permissionRequested(let request): "permissionRequested \(request.toolName)"
         case .backgroundTask(let task): "backgroundTask \(task.taskID) \(task.status.rawValue)"
+        case .userInputAccepted(let text): "userInputAccepted \(text.count)ch"
         case .turnEnded(let result): "turnEnded\(result.isError ? " (error)" : "")"
         case .failed(let error): "failed \(error.description)"
         case .diagnostic(let diagnostic): "diagnostic \(diagnostic.message)"

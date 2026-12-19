@@ -6,7 +6,11 @@ These full-window screenshots show the running example in dark mode. The chat us
 
 ![New conversation](example.png)
 
-![Preview chat with two completed tool calls](chat.png)
+![Model picker popover with thinking slider](model-picker.png)
+
+![Grouped model selector across clients](model-list.png)
+
+![Preview chat with grouped tool calls and file diff summary](chat.png)
 
 ## Manage Clients
 

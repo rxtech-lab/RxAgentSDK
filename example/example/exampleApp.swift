@@ -9,6 +9,9 @@ struct exampleApp: App {
         WindowGroup {
             ContentView(model: model)
                 .frame(minWidth: 900, minHeight: 600)
+                #if DEBUG
+                .preferredColorScheme(ScreenshotCapturer.outputDirectory != nil ? .dark : nil)
+                #endif
         }
         .commands {
             CommandGroup(replacing: .newItem) {
