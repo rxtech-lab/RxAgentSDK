@@ -1,3 +1,4 @@
+import RxAgentCore
 import SwiftUI
 
 /// Visibility of the built-in workspace and agent controls in the composer.
@@ -70,4 +71,25 @@ public extension View {
     ) -> some View {
         environment(\.agentWorkspaceContext, AgentWorkspaceContext(branch: branch, onChoose: onChoose))
     }
+
+    /// Supply an optional header rendered at the top of the composer's model
+    /// picker popover (for example, an account switcher chip).
+    func agentModelPickerHeader<Header: View>(
+        @ViewBuilder _ header: @escaping @MainActor (AgentClientID, @escaping @MainActor () -> Void) -> Header
+    ) -> some View {
+        environment(
+            \.agentModelPickerHeader,
+            AgentModelPickerHeaderSlot { clientID, dismiss in
+                AnyView(header(clientID, dismiss))
+            }
+        )
+    }
+}
+
+struct AgentModelPickerHeaderSlot: Sendable {
+    let makeHeader: @MainActor @Sendable (AgentClientID, @escaping @MainActor () -> Void) -> AnyView
+}
+
+extension EnvironmentValues {
+    @Entry var agentModelPickerHeader: AgentModelPickerHeaderSlot? = nil
 }

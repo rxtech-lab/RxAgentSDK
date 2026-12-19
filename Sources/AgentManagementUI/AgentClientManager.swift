@@ -472,6 +472,65 @@ public final class AgentClientManager {
         profiles = updated
         revision += 1
     }
+
+    /// An isolated manager populated with sample client installations and
+    /// accounts, suitable for SwiftUI previews and offline demos.
+    public static func preview() -> AgentClientManager {
+        let store = ACPClientStore(
+            file: URL.temporaryDirectory.appending(path: "rxagent-preview-\(UUID().uuidString)/clients.json")
+        )
+        let manager = AgentClientManager(store: store)
+        manager.loaded = true
+        manager.native = [
+            .claude: .init(executablePath: "/usr/local/bin/claude", version: "2.1.42", isManaged: false),
+            .codex: .init(executablePath: "/usr/local/bin/codex", version: "0.99.0", isManaged: true),
+        ]
+        manager.antigravity = .init(
+            kind: .officialCLI,
+            executablePath: "/usr/local/bin/agy",
+            arguments: ["acp"],
+            version: "1.5.29",
+            source: .path
+        )
+        manager.latest = ["codex": "0.100.0"]
+        manager.signedIn = ["claude", "codex", "agy"]
+        let work = ClientAccount(name: "Work")
+        let personal = ClientAccount(name: "Personal")
+        manager.nativeAccounts["codex"] = NativeAccounts(accounts: [personal, work], activeID: work.id)
+        manager.catalog = [
+            .init(
+                id: "gemini",
+                name: "Gemini CLI",
+                version: "0.26.0",
+                description: "Google’s command-line coding assistant.",
+                distribution: .init(npx: .init(package: "@google/gemini-cli"))
+            ),
+            .init(
+                id: "opencode",
+                name: "OpenCode",
+                version: "1.2.0",
+                distribution: .init(npx: .init(package: "opencode-ai"))
+            ),
+            .init(
+                id: "qwen",
+                name: "Qwen Code",
+                version: "0.8.3",
+                description: "Work with Qwen models from the terminal.",
+                distribution: .init(npx: .init(package: "@qwen-code/qwen-code"))
+            ),
+        ]
+        manager.profiles = [
+            .init(
+                installation: .init(
+                    registryID: "opencode",
+                    version: "1.2.0",
+                    name: "OpenCode",
+                    launch: .npx(package: "opencode-ai@1.2.0", args: ["acp"])
+                )
+            ),
+        ]
+        return manager
+    }
 }
 
 struct ClientError: LocalizedError {

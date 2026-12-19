@@ -43,16 +43,27 @@ struct ContentView: View {
 
                 AgentChatView(agent: model.agent)
                     .agentWorkspace(branch: branch) { isChoosingDirectory = true }
+                    .agentClientAccounts(manager: model.clientManager)
                     .disabled(model.clientSettingsFailed)
             }
             .toolbar { toolbarContent }
         }
         .sheet(isPresented: $showingClients, onDismiss: model.applyClientSettings) {
-            AgentClientSettingsView(manager: model.clientManager)
+            AgentClientSettingsView(manager: model.clientManager, refreshOnAppear: !model.usesShowcaseMode)
         }
         .onChange(of: agent.phase) { _, phase in
             if !phase.isBusy && !showingClients { model.applyClientSettings() }
         }
+        .onChange(of: model.clientManager.revision) { _, _ in
+            if !showingClients { model.applyClientSettings() }
+        }
+        #if DEBUG
+        .task {
+            await ScreenshotCapturer.run(model: model) {
+                showingClients = true
+            }
+        }
+        #endif
         .task(id: branchDirectory) {
             guard let directory = branchDirectory else { return }
             let name = await AgentTestbedModel.currentBranch(in: directory)
@@ -99,13 +110,6 @@ struct ContentView: View {
 
     private var sessionList: some View {
         List {
-            if model.pastSessions.isEmpty {
-                ContentUnavailableView(
-                    "No past sessions",
-                    systemImage: "clock",
-                    description: Text("Claude Code transcripts for this directory appear here.")
-                )
-            }
             ForEach(model.pastSessions) { summary in
                 Button {
                     Task { await model.resume(summary) }
@@ -125,6 +129,15 @@ struct ContentView: View {
             }
         }
         .listStyle(.sidebar)
+        .overlay {
+            if model.pastSessions.isEmpty {
+                ContentUnavailableView(
+                    "No past sessions",
+                    systemImage: "clock",
+                    description: Text("Claude Code transcripts for this directory appear here.")
+                )
+            }
+        }
     }
 
     /// A live view of the normalized event stream. When a decoder misbehaves,
@@ -151,7 +164,7 @@ struct ContentView: View {
 
     @ToolbarContentBuilder
     private var toolbarContent: some ToolbarContent {
-        if model.usesManagedClients {
+        if model.showsClientSettingsButton {
             ToolbarItem {
                 Button {
                     showingClients = true

@@ -74,18 +74,32 @@ final class ExampleUITests: XCTestCase {
         permission.click()
         app.menuItems["Auto"].click()
         XCTAssertEqual(permission.value as? String, "Auto")
-        let model = app.descendants(matching: .any)["agent-client-picker"].firstMatch
-        model.click()
-        app.menuItems["Preview Deep"].click()
-        XCTAssertEqual(model.value as? String, "Preview Deep")
+
+        let picker = app.buttons["agent-client-picker"].firstMatch
+        XCTAssertTrue(picker.waitForExistence(timeout: 10))
+        picker.click()
+
+        let chooseModel = app.buttons["agent-choose-model"].firstMatch
+        XCTAssertTrue(chooseModel.waitForExistence(timeout: 5))
+        chooseModel.click()
+
+        let deepModel = app.buttons["agent-model-row-preview-answer::preview-deep"].firstMatch
+        XCTAssertTrue(deepModel.waitForExistence(timeout: 5))
+        deepModel.click()
+
+        let slider = app.sliders["agent-reasoning-slider"].firstMatch
+        XCTAssertTrue(slider.waitForExistence(timeout: 5))
+        app.typeKey(.rightArrow, modifierFlags: [])
+
+        let fastMode = app.buttons["agent-fast-mode"].firstMatch
+        XCTAssertTrue(fastMode.waitForExistence(timeout: 5))
+        fastMode.click()
+
         let field = app.textViews.firstMatch
         field.click()
         field.typeText("Group tool calls and show the changes in each file.")
-        let effort = app.descendants(matching: .any)["agent-reasoning-picker"].firstMatch
-        effort.click()
-        app.menuItems["High"].click()
-        XCTAssertEqual(effort.value as? String, "High")
         XCTAssertEqual(field.value as? String, "Group tool calls and show the changes in each file.")
+        XCTAssertTrue((picker.value as? String)?.contains("Preview Deep") == true)
     }
 
     func testComposerSendsAndAssistantReplies() throws {
@@ -118,10 +132,15 @@ final class ExampleUITests: XCTestCase {
         let app = launchApp()
 
         // The second preview client is scripted to make tool calls.
-        let picker = app.descendants(matching: .any)["agent-client-picker"].firstMatch
+        let picker = app.buttons["agent-client-picker"].firstMatch
         XCTAssertTrue(picker.waitForExistence(timeout: 10))
         picker.click()
-        app.menuItems["Preview (tools)"].click()
+        let chooseModel = app.buttons["agent-choose-model"].firstMatch
+        XCTAssertTrue(chooseModel.waitForExistence(timeout: 5))
+        chooseModel.click()
+        let toolsModel = app.buttons["agent-model-row-preview-tools::preview-tools-deep"].firstMatch
+        XCTAssertTrue(toolsModel.waitForExistence(timeout: 5))
+        toolsModel.click()
 
         let field = app.textViews.firstMatch
         field.click()
@@ -171,5 +190,116 @@ final class ExampleUITests: XCTestCase {
             sessionStarted.waitForExistence(timeout: 20),
             "the normalized event stream should be visible in the inspector"
         )
+    }
+
+    /// Captures full-window Dark Mode screenshots for documentation when
+    /// `RXAGENT_EXAMPLE_SCREENSHOT_DIR` is set.
+    func testCaptureShowcaseScreenshots() throws {
+        guard let outputDir = ProcessInfo.processInfo.environment["RXAGENT_EXAMPLE_SCREENSHOT_DIR"],
+              !outputDir.isEmpty else {
+            throw XCTSkip("Set RXAGENT_EXAMPLE_SCREENSHOT_DIR to capture showcase screenshots.")
+        }
+        let directory = URL(filePath: outputDir)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+
+        let app = XCUIApplication()
+        app.launchArguments += ["-RXAgentShowcase", "YES", "-AppleInterfaceStyle", "Dark"]
+        let root = URL(filePath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        app.launchEnvironment["RXAGENT_PREVIEW_DIRECTORY"] = root.path
+        app.launch()
+        app.activate()
+        XCTAssertTrue(app.wait(for: .runningForeground, timeout: 10))
+
+        let window = app.windows.firstMatch
+        XCTAssertTrue(window.waitForExistence(timeout: 10))
+
+        let picker = app.buttons["agent-client-picker"].firstMatch
+        XCTAssertTrue(picker.waitForExistence(timeout: 10))
+        let readyPredicate = NSPredicate(format: "value CONTAINS %@", "Opus 4.6")
+        let readyExp = XCTNSPredicateExpectation(predicate: readyPredicate, object: picker)
+        XCTAssertEqual(XCTWaiter.wait(for: [readyExp], timeout: 10), .completed)
+        Thread.sleep(forTimeInterval: 0.6)
+
+        func saveWindowScreenshot(_ name: String, includeOverlay: Bool = false) throws {
+            if !includeOverlay {
+                let png = window.screenshot().pngRepresentation
+                try png.write(to: directory.appending(path: name))
+                return
+            }
+            let screen = XCUIScreen.main.screenshot()
+            let fullImage = screen.image
+            guard let cgImage = fullImage.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+                try window.screenshot().pngRepresentation.write(to: directory.appending(path: name))
+                return
+            }
+            let screenFrame = NSScreen.main?.frame ?? CGRect(origin: .zero, size: fullImage.size)
+            let scaleX = CGFloat(cgImage.width) / max(1, screenFrame.width)
+            let scaleY = CGFloat(cgImage.height) / max(1, screenFrame.height)
+            let frame = window.frame
+            let cropRect = CGRect(
+                x: max(0, frame.origin.x * scaleX),
+                y: max(0, frame.origin.y * scaleY),
+                width: min(CGFloat(cgImage.width), frame.size.width * scaleX),
+                height: min(CGFloat(cgImage.height), frame.size.height * scaleY)
+            ).integral
+            guard let cropped = cgImage.cropping(to: cropRect) else {
+                try window.screenshot().pngRepresentation.write(to: directory.appending(path: name))
+                return
+            }
+            let rep = NSBitmapImageRep(cgImage: cropped)
+            guard let data = rep.representation(using: .png, properties: [:]) else {
+                try window.screenshot().pngRepresentation.write(to: directory.appending(path: name))
+                return
+            }
+            try data.write(to: directory.appending(path: name))
+        }
+
+        // 1. Welcome / empty state composer (RxCode-style centered composer + model pill)
+        try saveWindowScreenshot("example.png")
+
+        // 2. Open model picker popover (Thinking level slider + Fast mode + Account chip)
+        picker.click()
+        let chooseModel = app.buttons["agent-choose-model"].firstMatch
+        XCTAssertTrue(chooseModel.waitForExistence(timeout: 5))
+        Thread.sleep(forTimeInterval: 0.5)
+        try saveWindowScreenshot("model-picker.png", includeOverlay: true)
+
+        // 3. Navigate into Select model list
+        chooseModel.click()
+        let antigravityRow = app.buttons["agent-model-row-acp:antigravity::gemini-3.1-pro"].firstMatch
+        XCTAssertTrue(antigravityRow.waitForExistence(timeout: 5))
+        Thread.sleep(forTimeInterval: 0.4)
+        try saveWindowScreenshot("model-list.png", includeOverlay: true)
+
+        // Dismiss popover by clicking composer text field
+        let field = app.textViews.firstMatch
+        field.click()
+        Thread.sleep(forTimeInterval: 0.3)
+
+        // 4. Send a prompt and capture active chat with grouped tool calls & diff
+        field.typeText("Clean up the greeting")
+        app.buttons["agent-composer-send"].click()
+        let group = app.buttons["tool-calls-toggle"]
+        XCTAssertTrue(group.waitForExistence(timeout: 15))
+        let reply = app.staticTexts.containing(
+            NSPredicate(format: "value CONTAINS[c] %@", "Updated the greeting")
+        ).firstMatch
+        XCTAssertTrue(reply.waitForExistence(timeout: 15))
+        group.click()
+        let editCard = app.buttons["tool-call-Edit"]
+        XCTAssertTrue(editCard.waitForExistence(timeout: 10))
+        Thread.sleep(forTimeInterval: 0.5)
+        try saveWindowScreenshot("chat.png")
+
+        // 5. Open Manage Clients settings sheet
+        let manage = app.buttons["manageAgentClients"].firstMatch
+        XCTAssertTrue(manage.waitForExistence(timeout: 5))
+        manage.click()
+        XCTAssertTrue(app.staticTexts["Agent Clients"].waitForExistence(timeout: 10))
+        Thread.sleep(forTimeInterval: 0.5)
+        try saveWindowScreenshot("clients.png", includeOverlay: true)
+
+        app.buttons["Done"].firstMatch.click()
     }
 }
