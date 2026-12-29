@@ -308,6 +308,16 @@ actor ACPRuntime {
             try await applyModel(request.model, to: &entry, singleJob: singleJob)
             if applyMode {
                 try await applyPermissionMode(effectiveMode, to: &entry, forceReapply: loadedExisting)
+                // An ACP session may start in a permissive mode without offering Ask.
+                // Never start a managed prompt under a mode the host did not authorize.
+                if singleJob, let modes = entry.modeSelection, let active = modes.currentModeId,
+                   active == modes.bypassModeId || active == modes.acceptEditsModeId
+                    || (active == modes.autoModeId && effectiveMode != .auto) {
+                    throw AgentError.acpManualModeSwitchFailed(
+                        previousModeID: active,
+                        message: "Cannot confirm the requested approval mode on \(entry.clientDisplayName)."
+                    )
+                }
             }
             await applyReasoning(request.effort, to: &entry)
             if cancelledTurns.remove(request.turnID) != nil || Task.isCancelled {

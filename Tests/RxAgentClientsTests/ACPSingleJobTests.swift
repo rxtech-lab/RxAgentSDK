@@ -58,6 +58,46 @@ struct ACPSingleJobTests {
         #expect(failed)
     }
 
+    @Test("A supervised job rejects an unauthorized mode before prompting",
+          arguments: ["auto", "bypass", "acceptEdits"])
+    func rejectsPermissiveMode(_ mode: String) async throws {
+        let script = """
+        import json, signal, sys
+        signal.alarm(10)
+        def reply(**result):
+            print(json.dumps(dict(id=json.loads(input())['id'], result=result)), flush=True)
+        reply(agentCapabilities={})
+        active = sys.argv[1]
+        reply(sessionId='job', modes=dict(currentModeId=active, availableModes=[dict(id=active)]))
+        reply(stopReason='end_turn')
+        """
+        var client = ACPClient(binaryFile: URL(fileURLWithPath: "/opt/agent"), args: [],
+                               env: [:], id: .acp("fixture"))
+        client.sessionPolicy = .singleJob(mcpServers: [])
+        client.processLauncher = .init { _, _, environment, directory in
+            try ManagedProcess.launch(
+                executable: "/usr/bin/python3", arguments: ["-c", script, mode],
+                environment: environment, workingDirectory: directory
+            )
+        }
+        let request = AgentSendRequest(
+            threadID: AgentThreadID(), prompt: "test", workingDirectory: FileManager.default.temporaryDirectory,
+            permissionMode: mode == "auto" ? .default : .auto
+        )
+        var rejected = false
+        for await event in client.send(request) {
+            switch event {
+            case .failed(.acpManualModeSwitchFailed(let previous, _)):
+                #expect(previous == mode)
+                rejected = true
+            case .failed(let error): Issue.record("\(error)")
+            case .sessionStarted, .turnEnded: Issue.record("Unexpected permissive session")
+            default: break
+            }
+        }
+        #expect(rejected)
+    }
+
     @Test("ACP isolated turns reauthenticate, resume the same session and omit replayed text")
     func resume() async throws {
         let script = """
