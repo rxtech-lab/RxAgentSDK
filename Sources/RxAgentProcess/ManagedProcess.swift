@@ -23,6 +23,7 @@ public actor ManagedProcess {
     private var trackedDescendants: Set<pid_t> = []
     private var descendantTracker: Task<Void, Never>?
     private var hasTerminated = false
+    private var hasCleanedUp = false
     private var exitContinuations: [CheckedContinuation<Int32, Never>] = []
     private var exitStatus: Int32?
 
@@ -77,6 +78,7 @@ public actor ManagedProcess {
             stderrHandle: stderr.fileHandleForReading,
             maximumLineBytes: maximumLineBytes
         )
+        process.startExitWatcher()
         Task { await process.start() }
         return process
     }
@@ -97,9 +99,9 @@ public actor ManagedProcess {
     }
 
     private func start() {
+        guard !hasCleanedUp else { return }
         startDescendantTracker()
         startStderrReader()
-        startExitWatcher()
     }
 
     // MARK: - I/O
@@ -155,12 +157,13 @@ public actor ManagedProcess {
     // MARK: - Exit
 
     /// `waitpid` blocks until the child exits, so it must run on a dedicated
-    /// thread rather than the cooperative pool. Blocking a pool thread here
-    /// starves every other async operation in the process — with several agents
-    /// running at once that is a deadlock, not a slowdown.
-    private func startExitWatcher() {
+    /// OS thread rather than the cooperative pool or a shared dispatch queue.
+    /// On Linux, `libdispatch` uses a small fixed-size worker pool, so parking
+    /// indefinite `waitpid` calls on `blockingQueue` starves exit notifications,
+    /// stdout readers, and descendant snapshots when several processes run at once.
+    private nonisolated func startExitWatcher() {
         let pid = pid
-        Self.blockingQueue.async { [weak self] in
+        Self.detachBlockingThread { [weak self] in
             var status: Int32 = 0
             var result: pid_t = 0
             repeat {
@@ -170,7 +173,13 @@ public actor ManagedProcess {
         }
     }
 
-    /// Somewhere to park genuinely blocking POSIX calls.
+    /// Spawn a dedicated detached OS thread for indefinite blocking POSIX calls
+    /// (`waitpid`, pipe reads) that must never occupy the bounded dispatch pool.
+    static func detachBlockingThread(_ work: @escaping @Sendable () -> Void) {
+        Thread.detachNewThread(work)
+    }
+
+    /// Somewhere to park short-lived, bounded blocking POSIX calls (`ps`, one-shot commands).
     static let blockingQueue = DispatchQueue(
         label: "rxagent.process.blocking",
         qos: .utility,
@@ -227,10 +236,17 @@ public actor ManagedProcess {
     }
 
     /// Live descendants: everything ever seen, plus a fresh snapshot.
-    private func allKnownDescendants() -> [pid_t] {
+    private func allKnownDescendants() async -> [pid_t] {
+        let fresh = await ProcessSpawner.descendantPIDsAsync(of: pid, sid: sid)
         var union = trackedDescendants
-        union.formUnion(ProcessSpawner.descendantPIDs(of: pid, sid: sid))
+        union.formUnion(fresh)
         return ProcessSpawner.liveOnly(union)
+    }
+
+    private func recordAndFilterNewLiveDescendants(_ pids: [pid_t]) -> [pid_t] {
+        let unseen = pids.filter { !trackedDescendants.contains($0) }
+        trackedDescendants.formUnion(pids)
+        return ProcessSpawner.liveOnly(unseen)
     }
 
     // MARK: - Shutdown
@@ -251,24 +267,30 @@ public actor ManagedProcess {
         guard !hasTerminated else { return }
         hasTerminated = true
 
-        ProcessSpawner.signal(first, pgid: pid, escapees: allKnownDescendants())
+        let deadline = ContinuousClock.now + .seconds(graceSeconds)
+        ProcessSpawner.signal(first, pgid: pid, escapees: ProcessSpawner.liveOnly(trackedDescendants))
 
         // Strong on purpose: the caller usually drops its last reference right
         // after signalling, and a weak capture would let the SIGKILL fallback
         // silently vanish — leaving a child that ignored the first signal, and
         // just saw stdin close, free to finish its turn in the background.
         Task {
-            try? await Task.sleep(for: .seconds(graceSeconds))
+            let fresh = await ProcessSpawner.descendantPIDsAsync(of: self.pid, sid: self.sid)
+            let unseen = self.recordAndFilterNewLiveDescendants(fresh)
+            for pid in unseen { kill(pid, first) }
+
+            try? await Task.sleep(until: deadline)
             // Re-snapshot: this catches anything that appeared during the grace
             // window, and by now the root may be reaped — the accumulated set is
             // the only way to reach session-escaped, reparented children.
             let remaining = await self.allKnownDescendants()
             ProcessSpawner.signal(SIGKILL, pgid: self.pid, escapees: remaining)
-            await self.cleanUpHandles()
+            self.cleanUpHandles()
         }
     }
 
     private func cleanUpHandles() {
+        hasCleanedUp = true
         descendantTracker?.cancel()
         descendantTracker = nil
         stdoutHandle.readabilityHandler = nil

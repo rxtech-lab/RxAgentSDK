@@ -10,7 +10,7 @@ enum ProcessLifetimeWatcher {
         let result = rxagent_watch(child, &pid)
         guard result == 0 else { throw POSIXError(POSIXErrorCode(rawValue: result) ?? .EIO) }
         guard pid > 0 else { return }
-        ManagedProcess.blockingQueue.async { [pid] in
+        ManagedProcess.detachBlockingThread { [pid] in
             while waitpid(pid, nil, 0) < 0 && errno == EINTR {}
         }
     }

@@ -200,6 +200,39 @@ struct ClaudeWireDecoderTests {
         #expect(done.status == .completed)
     }
 
+    @Test("CLI task_updated and task_notification frames carry their status")
+    func cliBackgroundTaskFrames() {
+        var decoder = ClaudeWireDecoder()
+        let updated = decoder.decode(
+            line: #"{"type":"system","subtype":"task_updated","task_id":"bg1","patch":{"status":"killed"},"session_id":"s"}"#
+        )
+        guard case .backgroundTask(let update) = updated.first else {
+            Issue.record("expected backgroundTask")
+            return
+        }
+        #expect(update.status == .updated)
+        #expect(update.detail == "killed")
+
+        let notified = decoder.decode(
+            line: #"{"type":"system","subtype":"task_notification","task_id":"bg1","status":"completed","session_id":"s"}"#
+        )
+        guard case .backgroundTask(let done) = notified.first else {
+            Issue.record("expected backgroundTask")
+            return
+        }
+        #expect(done.status == .completed)
+        #expect(done.detail == "completed")
+
+        let failed = decoder.decode(
+            line: #"{"type":"system","subtype":"task_notification","task_id":"bg2","status":"failed","session_id":"s"}"#
+        )
+        guard case .backgroundTask(let failure) = failed.first else {
+            Issue.record("expected backgroundTask")
+            return
+        }
+        #expect(failure.status == .failed)
+    }
+
     @Test("Unknown frames and garbage are ignored")
     func ignoresGarbage() {
         var decoder = ClaudeWireDecoder()
