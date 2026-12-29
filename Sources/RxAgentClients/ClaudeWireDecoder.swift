@@ -78,18 +78,25 @@ struct ClaudeWireDecoder: Sendable {
                 permissionMode: reportedMode
             ))]
 
-        case "task_started", "task_updated", "task_completed", "task_failed":
+        case "task_started", "task_updated", "task_notification", "task_completed", "task_failed":
             guard let taskID = frame["task_id"]?.stringValue else { return [] }
+            // The CLI puts the status at the top level on `task_notification`
+            // and under `patch` on `task_updated`.
+            let detail = frame["status"]?.stringValue
+                ?? frame["patch"]?["status"]?.stringValue
+                ?? frame["task_status"]?.stringValue
             let status: BackgroundTaskEvent.Status = switch frame["subtype"]?.stringValue {
             case "task_started": .started
             case "task_completed": .completed
             case "task_failed": .failed
+            // A notification is always the task's terminal wake-up.
+            case "task_notification": detail == "completed" ? .completed : .failed
             default: .updated
             }
             return [.backgroundTask(BackgroundTaskEvent(
                 taskID: taskID,
                 status: status,
-                detail: frame["task_status"]?.stringValue
+                detail: detail
             ))]
 
         default:
