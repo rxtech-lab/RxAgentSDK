@@ -1,4 +1,4 @@
-#if os(macOS)
+#if os(macOS) || os(Linux)
 import Foundation
 
 /// Version output from Claude Code and Codex can include the runtime name.
@@ -13,6 +13,7 @@ public enum AgentRuntimeVersion {
         return String(output[range])
     }
 
+    #if os(macOS)
     public static func isUpdate(_ candidate: String, for installedOutput: String?) -> Bool {
         let candidateCore = candidate.components(separatedBy: "+")[0]
         guard AgentVersionCatalog.isValid(candidate), !candidateCore.contains("-"),
@@ -24,5 +25,6 @@ public enum AgentRuntimeVersion {
         return comparison == .orderedDescending
             || (comparison == .orderedSame && installedRelease.contains("-"))
     }
+    #endif
 }
 #endif

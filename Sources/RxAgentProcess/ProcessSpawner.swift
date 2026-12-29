@@ -1,5 +1,9 @@
-#if os(macOS)
+#if os(macOS) || os(Linux)
 import Foundation
+#if os(Linux)
+import Glibc
+import CRxAgentProcess
+#endif
 
 public enum ProcessSpawnError: Error, CustomStringConvertible {
     case spawnFailed(String)
@@ -33,6 +37,7 @@ public enum ProcessSpawner {
         stderrWriteFD: Int32,
         closeInChild: [Int32] = []
     ) throws -> pid_t {
+        #if os(macOS)
         var fileActions: posix_spawn_file_actions_t?
         guard posix_spawn_file_actions_init(&fileActions) == 0 else {
             throw ProcessSpawnError.spawnFailed("posix_spawn_file_actions_init failed")
@@ -74,12 +79,16 @@ public enum ProcessSpawner {
         guard maskResult == 0 else {
             throw ProcessSpawnError.spawnFailed("posix_spawnattr_setsigmask failed (\(maskResult))")
         }
+        // Only the three dup2 destinations belong in the child. An inherited
+        // duplicate of a pipe can hide EOF or a broken reply until process exit.
         let flags = Int16(POSIX_SPAWN_SETSID) | Int16(POSIX_SPAWN_SETSIGMASK)
+            | Int16(truncatingIfNeeded: POSIX_SPAWN_CLOEXEC_DEFAULT)
         let flagsResult = posix_spawnattr_setflags(&attributes, flags)
         guard flagsResult == 0 else {
             throw ProcessSpawnError.spawnFailed("posix_spawnattr_setflags failed (\(flagsResult))")
         }
 
+        #endif
         var argv: [UnsafeMutablePointer<CChar>?] = ([executable] + arguments).map { strdup($0) }
         argv.append(nil)
         defer { argv.forEach { if let pointer = $0 { free(pointer) } } }
@@ -91,7 +100,11 @@ public enum ProcessSpawner {
 
         var pid: pid_t = 0
         let result = executable.withCString { path in
+            #if os(Linux)
+            rxagent_spawn(&pid, path, argv, envp, workingDirectory, stdinReadFD, stdoutWriteFD, stderrWriteFD)
+            #else
             posix_spawn(&pid, path, &fileActions, &attributes, argv, envp)
+            #endif
         }
         guard result == 0 else {
             throw ProcessSpawnError.spawnFailed(

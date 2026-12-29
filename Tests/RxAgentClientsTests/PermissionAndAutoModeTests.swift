@@ -1,4 +1,4 @@
-#if os(macOS)
+#if os(macOS) || os(Linux)
 import Foundation
 import Testing
 import RxAgentBridge
@@ -91,9 +91,10 @@ struct ClaudePermissionTests {
 
         let script = root.appendingPathComponent("fake-claude.py")
         let hookResultsPath = root.appendingPathComponent("hook-results.json")
+        let initialized = root.appendingPathComponent("init-received")
         try """
         #!/usr/bin/env python3
-        import json, sys, urllib.request
+        import json, os, sys, time, urllib.request
 
         settings_path = None
         perm_mode = 'default'
@@ -113,6 +114,15 @@ struct ClaudePermissionTests {
             'model': 'claude-sonnet-5-5',
             'permissionMode': perm_mode,
         }), flush=True)
+
+        # The hook uses a separate socket. Only test native deferral once
+        # the client has processed the CLI's permission mode on stdout.
+        for _ in range(1000):
+            if os.path.exists('init-received'):
+                break
+            time.sleep(0.01)
+        else:
+            sys.exit('Client did not process system/init')
 
         with open(settings_path) as f:
             settings = json.load(f)
@@ -156,6 +166,7 @@ struct ClaudePermissionTests {
 
         var ended = false
         for await event in client.send(request) {
+            if case .sessionStarted = event { try Data().write(to: initialized) }
             if case .turnEnded(let result) = event { ended = !result.isError }
         }
 

@@ -1,5 +1,9 @@
-#if os(macOS)
+#if os(macOS) || os(Linux)
 import Foundation
+#if os(Linux)
+import Glibc
+import CRxAgentProcess
+#endif
 
 public enum LineReader {
     /// Stream newline-delimited lines from a file handle.
@@ -12,39 +16,74 @@ public enum LineReader {
     /// no global async state, so concurrent readers don't interfere.
     ///
     /// This is load-bearing, not a style preference. Do not "modernize" it.
-    public static func lines(from handle: FileHandle) -> AsyncStream<String> {
+    public static func lines(
+        from handle: FileHandle, maximumLineBytes: Int? = nil,
+        onOverflow: @escaping @Sendable () -> Void = {}
+    ) -> AsyncStream<String> {
         AsyncStream { continuation in
-            // `buffer` is touched only from the readabilityHandler, which Dispatch
-            // serializes onto one internal queue per FileHandle — no lock needed.
+            #if os(Linux)
+            // A final pipe write can arrive with hangup, without a second
+            // readability notification. Drain through EOF off the actor pool.
+            ManagedProcess.blockingQueue.async {
+                var buffer = Data()
+                defer { continuation.finish() }
+                while true {
+                    let chunk = handle.availableData
+                    guard !chunk.isEmpty else {
+                        flush(&buffer, to: continuation)
+                        return
+                    }
+                    if !consume(chunk, buffer: &buffer, to: continuation,
+                                limit: maximumLineBytes, onOverflow: onOverflow) { return }
+                }
+            }
+            #else
+            // Dispatch serializes this handler on a queue per file handle.
             nonisolated(unsafe) var buffer = Data()
-
             handle.readabilityHandler = { fileHandle in
                 let chunk = fileHandle.availableData
-                if chunk.isEmpty {
-                    // EOF. Flush a trailing line that had no terminator.
-                    if !buffer.isEmpty, let trailing = String(data: buffer, encoding: .utf8) {
-                        continuation.yield(trailing)
-                        buffer.removeAll(keepingCapacity: false)
-                    }
+                guard !chunk.isEmpty else {
+                    flush(&buffer, to: continuation)
                     fileHandle.readabilityHandler = nil
                     continuation.finish()
                     return
                 }
-
-                buffer.append(chunk)
-                while let newlineIndex = buffer.firstIndex(of: 0x0A) {
-                    let lineData = buffer[buffer.startIndex..<newlineIndex]
-                    buffer.removeSubrange(buffer.startIndex...newlineIndex)
-                    if let line = String(data: lineData, encoding: .utf8) {
-                        continuation.yield(line)
-                    }
+                if !consume(chunk, buffer: &buffer, to: continuation,
+                            limit: maximumLineBytes, onOverflow: onOverflow) {
+                    fileHandle.readabilityHandler = nil
+                    continuation.finish()
                 }
             }
-
-            continuation.onTermination = { _ in
-                handle.readabilityHandler = nil
-            }
+            continuation.onTermination = { _ in handle.readabilityHandler = nil }
+            #endif
         }
+    }
+
+    private static func consume(_ chunk: Data, buffer: inout Data,
+                                to continuation: AsyncStream<String>.Continuation,
+                                limit: Int?, onOverflow: () -> Void) -> Bool {
+        buffer.append(chunk)
+        while let index = buffer.firstIndex(of: 0x0A) {
+            if let limit, index - buffer.startIndex > limit {
+                onOverflow()
+                return false
+            }
+            let line = String(data: buffer[..<index], encoding: .utf8)
+            buffer.removeSubrange(...index)
+            if let line, case .terminated = continuation.yield(line) { return false }
+        }
+        if let limit, buffer.count > limit {
+            onOverflow()
+            return false
+        }
+        return true
+    }
+
+    private static func flush(_ buffer: inout Data, to continuation: AsyncStream<String>.Continuation) {
+        if !buffer.isEmpty, let line = String(data: buffer, encoding: .utf8) {
+            continuation.yield(line)
+        }
+        buffer.removeAll(keepingCapacity: false)
     }
 
     /// Serialize a JSON value and write it as one NDJSON line.
@@ -55,14 +94,23 @@ public enum LineReader {
     /// and which would take down the host app instead of surfacing an error.
     public static func writeJSONLine(_ object: Any, to handle: FileHandle) throws {
         let data = try JSONSerialization.data(withJSONObject: object, options: [])
-        try handle.write(contentsOf: data)
-        try handle.write(contentsOf: Data([0x0A]))
+        try writeFrame(data, to: handle)
     }
 
     public static func writeLine(_ line: String, to handle: FileHandle) throws {
         guard let data = line.data(using: .utf8) else { return }
-        try handle.write(contentsOf: data)
-        try handle.write(contentsOf: Data([0x0A]))
+        try writeFrame(data, to: handle)
+    }
+
+    private static func writeFrame(_ bytes: Data, to handle: FileHandle) throws {
+        var frame = bytes
+        frame.append(0x0A)
+        #if os(Linux)
+        let result = frame.withUnsafeBytes { rxagent_write(handle.fileDescriptor, $0.baseAddress, $0.count) }
+        guard result == 0 else { throw POSIXError(POSIXErrorCode(rawValue: result) ?? .EIO) }
+        #else
+        try handle.write(contentsOf: frame)
+        #endif
     }
 }
 #endif

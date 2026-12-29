@@ -15,7 +15,7 @@ A Swift SDK for driving agents behind one API, with SwiftUI views for the chat s
 Two families of agent, same `AgentClient` protocol and the same event stream:
 
 - **Coding-agent CLIs** — **Claude Code**, **OpenAI Codex**, and any **ACP** agent.
-  Each runs in a child process and does its own tool-calling. macOS only.
+  Each runs in a child process on macOS or Linux.
 - **In-process models** — any **OpenAI-compatible** `/chat/completions` endpoint, and
   Apple's on-device **FoundationModels**. No subprocess, so these work on iOS too; the
   SDK runs the tool-calling loop itself.
@@ -36,7 +36,21 @@ let agent = Agent(
 AgentChatView(agent: agent)
 ```
 
-Requires macOS 26 / iOS 26 and Swift 6.
+The Apple UI requires macOS 26 or iOS 26. The package uses Swift 6.2 or later.
+
+## Headless clients
+
+Select the SwiftPM product `RxAgentHeadless` on Linux or macOS. Import
+`RxAgentClients`, `RxAgentCore` and `RxAgentProcess`. Linux builds target
+glibc 2.34 or newer and use the same Codex, Claude Code and ACP clients as macOS.
+
+For supervised jobs, provide an explicit executable, a complete per-account
+environment and an `AgentProcessLauncher`. The launcher can wrap the final
+command in a container before calling `ManagedProcess.launch`. Set
+`ClaudeCodeClient.usesStdioPermissions` for approvals without desktop hooks,
+or use `ACPClient.sessionPolicy = .singleJob(mcpServers: [])` to avoid pooled
+sessions and callbacks into the host filesystem. Supply a permission resolver
+with the request. Unhandled approvals default to denial.
 
 ---
 
@@ -799,9 +813,9 @@ show the settings with isolated sample profiles.
 RxAgentCore       models, typed events, AnyAgentTool, PartialBlockAssembler, TranscriptReducer
 RxAgentContext    Agent, AgentContext, Skill, the FoundationModels tool bridge
 RxAgentLLM        OpenAIChatClient, FoundationModelsClient, MCPHTTPClient, AgentToolSurface
-RxAgentProcess    posix_spawn, NDJSON reader, JSONRPCConnection   (macOS)
-RxAgentBridge     LocalToolServer, ApprovalServer, MCP config      (macOS)
-RxAgentClients    CLI clients, runtime installers, ACP registry and accounts (macOS)
+RxAgentProcess    posix_spawn, NDJSON reader, JSONRPCConnection   (macOS and Linux)
+RxAgentBridge     LocalToolServer, ApprovalServer, MCP config      (macOS and Linux)
+RxAgentClients    CLI clients (macOS and Linux), runtime management (macOS)
 AgentManagementUI Agent avatars, actions and macOS client settings
 RxAgentHarness    HarnessAgent: in-process coding agent, opencode-style tools, permissions,
                   compaction, session storage; HarnessAgentClient adapts it to AgentClient

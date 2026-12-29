@@ -1,12 +1,24 @@
-#if os(macOS)
+#if os(macOS) || os(Linux)
 import Foundation
 import RxAgentCore
 import RxAgentProcess
 
 /// Discovery and account operations for the native Claude Code and Codex CLIs.
 /// Explicit paths are useful when managing a particular installation. Otherwise
-/// both discovery and chat prefer the managed copy, then search the user's PATH.
+/// discovery and chat search PATH, preferring the managed copy on macOS.
 public struct NativeAgentRuntime: Sendable {
+    public enum Runtime: String, Sendable {
+        case claude
+        case codex
+
+        public var package: String {
+            switch self {
+            case .claude: "@anthropic-ai/claude-code"
+            case .codex: "@openai/codex"
+            }
+        }
+    }
+
     public struct Installation: Sendable, Equatable {
         public let executablePath: String
         public let version: String?
@@ -35,11 +47,11 @@ public struct NativeAgentRuntime: Sendable {
         }
     }
 
-    public let runtime: AgentRuntimeInstaller.Runtime
+    public let runtime: Runtime
     private let binaryPath: String?
     private let accountDirectory: URL?
 
-    public init(_ runtime: AgentRuntimeInstaller.Runtime, binaryPath: String? = nil, accountDirectory: URL? = nil) {
+    public init(_ runtime: Runtime, binaryPath: String? = nil, accountDirectory: URL? = nil) {
         self.runtime = runtime
         self.binaryPath = binaryPath
         self.accountDirectory = accountDirectory
@@ -75,11 +87,18 @@ public struct NativeAgentRuntime: Sendable {
     func executablePath() async -> String? {
         let files = FileManager.default
         if let binaryPath { return files.isExecutableFile(atPath: binaryPath) ? binaryPath : nil }
-        let managed = AgentRuntimeInstaller.executablePath(for: runtime)
-        if files.isExecutableFile(atPath: managed) { return managed }
+        if let managed = managedPath, files.isExecutableFile(atPath: managed) { return managed }
         guard let path = await ShellEnvironment.shared.findBinary(named: runtime.rawValue),
               files.isExecutableFile(atPath: path) else { return nil }
         return path
+    }
+
+    private var managedPath: String? {
+        #if os(macOS)
+        AgentRuntimeInstaller.executablePath(for: runtime)
+        #else
+        nil
+        #endif
     }
 
     public func discover() async -> Installation? {
@@ -87,7 +106,7 @@ public struct NativeAgentRuntime: Sendable {
         let output = try? await command(executable, ["--version"])
         return Installation(
             executablePath: executable, version: AgentRuntimeVersion.parse(output),
-            isManaged: executable == AgentRuntimeInstaller.executablePath(for: runtime)
+            isManaged: executable == managedPath
         )
     }
 

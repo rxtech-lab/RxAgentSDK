@@ -1,4 +1,4 @@
-#if os(macOS)
+#if os(macOS) || os(Linux)
 import Foundation
 import RxAgentProcess
 import RxAgentCore
@@ -18,6 +18,7 @@ actor CodexTurnDecoder {
     private let planMode: Bool
     private let agentThreadID: AgentThreadID?
     private let clientID: AgentClientID
+    private let hostManaged: Bool
 
     private var threadID: String?
     /// Codex's own id for the running turn. `turn/steer` names it as a
@@ -48,18 +49,21 @@ actor CodexTurnDecoder {
         permissionMode: PermissionMode,
         planMode: Bool = false,
         agentThreadID: AgentThreadID? = nil,
-        clientID: AgentClientID
+        clientID: AgentClientID,
+        hostManaged: Bool = false
     ) {
         self.turnID = turnID
         self.continuation = continuation
         self.permissions = permissions
-        self.permissionMode = permissionMode
+        self.permissionMode = hostManaged ? .default : permissionMode
         self.planMode = planMode
         self.agentThreadID = agentThreadID
         self.clientID = clientID
+        self.hostManaged = hostManaged
     }
 
     func updatePermissionMode(_ mode: PermissionMode) {
+        guard !hostManaged else { return }
         permissionMode = mode
     }
 
@@ -128,6 +132,11 @@ actor CodexTurnDecoder {
 
         case "turn/completed":
             if let usage = Self.usage(from: params) { finalUsage = usage }
+            let status = params["turn"]?["status"]?.stringValue
+            if status != "completed", hostManaged || status != nil {
+                didFail = true
+                failureMessage = params["turn"]?["error"]?["message"]?.stringValue
+            }
             signalTurnEnd()
 
         case "turn/failed", "error":
@@ -170,12 +179,25 @@ actor CodexTurnDecoder {
         turnEndWaiters.removeAll()
     }
 
+    func disconnected() {
+        guard !turnHasEnded else { return }
+        didFail = true
+        failureMessage = "Codex disconnected before completing the turn."
+        signalTurnEnd()
+    }
+
     // MARK: - Agent -> client requests
 
     func handleServerRequest(
         method: String,
         params: JSONValue
     ) async -> Result<JSONValue, JSONRPCConnection.JSONRPCError> {
+        // The headless transport can approve a single command or file change.
+        // It has no representation for grants, questions or MCP elicitations.
+        if hostManaged, method != "item/commandExecution/requestApproval",
+           method != "item/fileChange/requestApproval" {
+            return .failure(.methodNotFound)
+        }
         switch method {
         case "item/commandExecution/requestApproval",
              "item/fileChange/requestApproval",
@@ -191,7 +213,7 @@ actor CodexTurnDecoder {
             }
             let decision = await resolveApproval(method: method, params: params)
             return .success(.object([
-                "decision": .string(decision.isAllowed ? "accept" : "reject"),
+                "decision": .string(decision.isAllowed ? "accept" : (hostManaged ? "decline" : "reject")),
             ]))
 
         case "item/permissions/requestApproval":
@@ -262,7 +284,7 @@ actor CodexTurnDecoder {
 
     private func applyDecisionModeIfNeeded(_ decision: PermissionDecision) {
         if case .allowAndSetMode(let newMode) = decision {
-            permissionMode = newMode
+            updatePermissionMode(newMode)
         }
     }
 
@@ -419,7 +441,8 @@ actor CodexTurnDecoder {
         continuation.yield(.toolCallResult(
             id: id,
             content: Self.toolOutput(from: item),
-            isError: status == "failed" || status == "declined"
+            isError: status == "failed" || status == "declined" || status == "cancelled"
+                || (item["exitCode"]?.intValue ?? 0) != 0
                 || Self.indicatesError(item["failure"])
                 || Self.indicatesError(item["error"]) || item["isError"]?.boolValue == true
         ))

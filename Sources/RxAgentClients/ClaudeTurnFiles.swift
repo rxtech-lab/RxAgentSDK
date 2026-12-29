@@ -1,4 +1,4 @@
-#if os(macOS)
+#if os(macOS) || os(Linux)
 import Foundation
 import RxAgentBridge
 import RxAgentCore
@@ -15,13 +15,13 @@ struct ClaudeTurnFiles {
 
     private let directory: URL?
 
-    init(request: AgentSendRequest, preapprovedTools: [String]) throws {
+    init(request: AgentSendRequest, preapprovedTools: [String], usesStdioPermissions: Bool = false) throws {
         let runToken = UUID().uuidString
         self.runToken = runToken
         let effectiveMode: PermissionMode = request.planMode ? .plan : request.permissionMode
         self.effectivePermissionMode = effectiveMode
 
-        let needsHooks = !effectiveMode.skipsHookPipeline
+        let needsHooks = !usesStdioPermissions && !effectiveMode.skipsHookPipeline
         let needsMCP = !request.mcpServers.isEmpty || request.toolServer != nil
 
         guard needsHooks || needsMCP else {
@@ -33,7 +33,10 @@ struct ClaudeTurnFiles {
 
         let directory = FileManager.default.temporaryDirectory
             .appending(path: "rxagent-claude-\(runToken)")
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        // A Linux host can have several users sharing the temporary directory.
+        // Only this user should be able to read the MCP and hook configuration.
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
         self.directory = directory
 
         if needsMCP {
@@ -76,8 +79,10 @@ struct ClaudeTurnFiles {
     }
 
     func cleanUp() {
-        let runToken = runToken
-        Task { await ApprovalServer.shared.unregister(runToken: runToken) }
+        if hookSettingsPath != nil {
+            let runToken = runToken
+            Task { await ApprovalServer.shared.unregister(runToken: runToken) }
+        }
         if let directory {
             try? FileManager.default.removeItem(at: directory)
         }

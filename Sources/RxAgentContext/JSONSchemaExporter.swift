@@ -1,3 +1,4 @@
+#if canImport(FoundationModels)
 import Foundation
 import FoundationModels
 import RxAgentCore
@@ -48,3 +49,4 @@ public enum JSONSchemaExporter {
         }
     }
 }
+#endif

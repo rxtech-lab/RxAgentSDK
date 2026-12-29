@@ -1,4 +1,4 @@
-#if os(macOS)
+#if os(macOS) || os(Linux)
 import Foundation
 import RxAgentCore
 import RxAgentProcess
@@ -11,6 +11,7 @@ import RxAgentProcess
 /// each new turn's stream.
 actor ACPUpdateDecoder {
     private let clientID: AgentClientID
+    private let singleJob: Bool
 
     private var continuation: AsyncStream<AgentEvent>.Continuation?
     private(set) var pendingPermissions = 0
@@ -33,6 +34,7 @@ actor ACPUpdateDecoder {
     }
 
     func updatePermissionMode(_ mode: PermissionMode) {
+        guard !singleJob else { return }
         permissionMode = mode
     }
 
@@ -42,8 +44,9 @@ actor ACPUpdateDecoder {
     /// Tool calls seen this turn, so an update for an unseen id can open one.
     private var liveToolCalls: Set<String> = []
 
-    init(clientID: AgentClientID) {
+    init(clientID: AgentClientID, singleJob: Bool = false) {
         self.clientID = clientID
+        self.singleJob = singleJob
     }
 
     /// Point the decoder at a new turn's stream.
@@ -57,7 +60,7 @@ actor ACPUpdateDecoder {
     ) {
         self.continuation = continuation
         self.permissions = permissions
-        self.permissionMode = permissionMode
+        self.permissionMode = singleJob ? .default : permissionMode
         self.threadID = threadID
         self.onModeChanged = onModeChanged
         self.startedAt = Date()
@@ -184,6 +187,9 @@ actor ACPUpdateDecoder {
         method: String,
         params: JSONValue
     ) async -> Result<JSONValue, JSONRPCConnection.JSONRPCError> {
+        // A container must not read or write host paths through a callback,
+        // even if it ignores the capabilities advertised in initialize.
+        if singleJob, method != "session/request_permission" { return .failure(.methodNotFound) }
         switch method {
         case "fs/read_text_file":
             return readTextFile(params)
@@ -254,9 +260,19 @@ actor ACPUpdateDecoder {
         let rawInput = toolCall["rawInput"]?.objectValue ?? [:]
         let rawTitle = toolCall["title"]?.stringValue ?? ""
         let rawKind = toolCall["kind"]?.stringValue
-        let options = params["options"]?.arrayValue ?? []
+        var options = params["options"]?.arrayValue ?? []
 
         let isQuestion = Self.isAskUserPermission(params)
+        if singleJob {
+            // A boolean job approval cannot answer a question or grant
+            // permission beyond this call. Reject ambiguous option IDs.
+            guard !isQuestion, rawKind?.lowercased() != "question", pendingPermissions == 1,
+                  continuation != nil, let once = options.first(where: { $0["kind"]?.stringValue == "allow_once" }),
+                  let id = once["optionId"]?.stringValue, !id.isEmpty,
+                  options.filter({ $0["optionId"]?.stringValue == id }).count == 1
+            else { return Self.permissionOutcome(for: .deny, in: []) }
+            options = [once]
+        }
         let toolName: String
         let toolInput: [String: JSONValue]
         if Self.isMCPToolCall(toolCallObject, rawInput: rawInput, title: rawTitle) {
@@ -293,7 +309,7 @@ actor ACPUpdateDecoder {
         continuation?.yield(.permissionRequested(request))
 
         let decision = await permissions?.resolve(request) ?? .deny
-        if case .allowAndSetMode(let newMode) = decision {
+        if !singleJob, case .allowAndSetMode(let newMode) = decision {
             permissionMode = newMode
             if let onModeChanged {
                 await onModeChanged(newMode)
@@ -401,7 +417,7 @@ actor ACPUpdateDecoder {
             messageOpen = false
         }
         continuation?.yield(.turnEnded(TurnResult(
-            isError: stopReason == "refusal",
+            isError: singleJob ? stopReason != "end_turn" : stopReason == "refusal",
             durationMS: Int(Date().timeIntervalSince(startedAt) * 1000),
             usage: nil,
             nativeSessionID: sessionID

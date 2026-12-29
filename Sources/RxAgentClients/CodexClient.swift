@@ -1,4 +1,4 @@
-#if os(macOS)
+#if os(macOS) || os(Linux)
 import Foundation
 import RxAgentBridge
 import RxAgentCore
@@ -25,6 +25,11 @@ public struct CodexClient: AgentClient {
     public var provider: AgentProvider { .codex }
     public let capabilities: AgentCapabilities
     public var sessionScope: String? { accountDirectory?.standardizedFileURL.path }
+
+    /// A host-managed job uses the supplied executable, environment, approval
+    /// policy and sandbox. It cannot inherit login-shell settings or widen its
+    /// permissions through the interactive mode picker.
+    public var processLauncher: AgentProcessLauncher?
 
     let binaryPath: String?
     let accountDirectory: URL?
@@ -68,18 +73,21 @@ public struct CodexClient: AgentClient {
     public func isAvailable() async -> Bool { await resolveBinary() != nil }
 
     func resolveBinary() async -> String? {
-        if let binaryPath { return binaryPath }
+        if binaryPath != nil || processLauncher != nil { return binaryPath }
         return await NativeAgentRuntime(.codex).executablePath()
     }
 
     func launchEnvironment() async throws -> [String: String] {
-        try await NativeAgentRuntime(.codex, accountDirectory: accountDirectory)
+        if processLauncher != nil { return environmentOverrides }
+        return try await NativeAgentRuntime(.codex, accountDirectory: accountDirectory)
             .environment(overrides: environmentOverrides)
     }
 
     /// What the installed CLI reports for the user's account, or ``fallbackModels``
     /// if it isn't installed or can't answer. May launch the CLI, which can take seconds.
     public func availableModels() async -> [AgentModelOption] {
+        // The standalone catalog probe does not use the host's launcher.
+        guard processLauncher == nil else { return fallbackModels }
         guard let binary = await resolveBinary() else { return fallbackModels }
         guard let environment = try? await launchEnvironment() else { return fallbackModels }
         let arguments = launchArguments()
@@ -144,9 +152,9 @@ public struct CodexClient: AgentClient {
             var environment = try await launchEnvironment()
             // Include bearer tokens named by the MCP bearer_token_env_var overrides.
             environment.merge(mcp.environment) { _, new in new }
-            Self.bypassProxyForLoopback(&environment)
+            if processLauncher == nil { Self.bypassProxyForLoopback(&environment) }
             guard !Task.isCancelled else { return finishCancelled(continuation) }
-            process = try ManagedProcess.launch(
+            process = try (processLauncher ?? .standard).launch(
                 executable: binary,
                 arguments: arguments,
                 environment: environment,
@@ -166,7 +174,8 @@ public struct CodexClient: AgentClient {
             permissionMode: request.permissionMode,
             planMode: isPlan,
             agentThreadID: request.threadID,
-            clientID: id
+            clientID: id,
+            hostManaged: processLauncher != nil
         )
         let connection = JSONRPCConnection(process: process)
 
@@ -186,6 +195,9 @@ public struct CodexClient: AgentClient {
             },
             onNotification: { method, params in
                 await decoder.handleNotification(method: method, params: params)
+            },
+            onDisconnect: {
+                await decoder.disconnected()
             }
         )
 
@@ -235,7 +247,7 @@ public struct CodexClient: AgentClient {
                     "thread/resume",
                     params: resumeParams(request, threadID: resumeID, configOverride: threadConfigOverride)
                 )
-                threadID = Self.threadID(from: result) ?? resumeID
+                threadID = try resolvedThreadID(from: result, resuming: resumeID)
                 // Codex accepts resume developerInstructions but can omit them from
                 // the next model request (openai/codex#19045). Update both the native
                 // baseline above and the model-visible developer context below.
@@ -245,7 +257,7 @@ public struct CodexClient: AgentClient {
                     "thread/start",
                     params: startParams(request, configOverride: threadConfigOverride)
                 )
-                threadID = Self.threadID(from: result) ?? UUID().uuidString
+                threadID = try resolvedThreadID(from: result, resuming: nil)
             }
 
             if let policy = mcpVerification {
@@ -269,19 +281,9 @@ public struct CodexClient: AgentClient {
             let started = try await connection.request("turn/start", params: turnParams(request, threadID: threadID))
             await decoder.recordNativeTurnID(CodexTurnDecoder.nativeTurnID(from: started))
 
-            // If the child dies mid-turn no completion notification will ever
-            // arrive, so a watcher unblocks the wait on process exit.
-            //
-            // Deliberately not a task group: leaving a group's scope awaits
-            // *every* child, and `waitForExit()` doesn't observe cancellation —
-            // so a group would keep waiting for a process that is still alive
-            // and idle, which is precisely the normal case here.
-            let exitWatcher = Task {
-                _ = await process.waitForExit()
-                await decoder.signalTurnEnd()
-            }
+            // The disconnect callback runs after all buffered notifications,
+            // even when a short-lived app-server exits just after its reply.
             await decoder.waitForTurnEnd()
-            exitWatcher.cancel()
 
             if Task.isCancelled {
                 continuation.yield(.failed(.cancelled))
@@ -449,6 +451,7 @@ public struct CodexClient: AgentClient {
     }
 
     private func effectiveApprovalPolicy(_ request: AgentSendRequest) -> CodexApprovalPolicy {
+        if processLauncher != nil { return approvalPolicy }
         if Self.isPlanMode(request) { return .onRequest }
         return switch request.permissionMode {
         case .default, .plan: .untrusted
@@ -467,6 +470,7 @@ public struct CodexClient: AgentClient {
 
     private func effectiveSandbox(_ request: AgentSendRequest) -> CodexSandboxMode {
         if Self.isPlanMode(request) { return .readOnly }
+        if processLauncher != nil { return sandbox }
         return request.permissionMode == .bypassPermissions ? .dangerFullAccess : sandbox
     }
 
@@ -487,6 +491,20 @@ public struct CodexClient: AgentClient {
     allowed. End with a concise summary of the proposed plan and wait for the user to \
     disable plan mode before making changes.
     """
+
+    func resolvedThreadID(from result: JSONValue, resuming expected: String?) throws -> String {
+        if processLauncher != nil {
+            // Only the provider's native thread identity belongs in a job
+            // journal. A top-level response ID is not a resumable session.
+            guard let id = result["thread"]?["id"]?.stringValue,
+                  !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  expected == nil || id == expected else {
+                throw AgentError.protocolViolation("Codex did not return the expected thread identity.")
+            }
+            return id
+        }
+        return Self.threadID(from: result) ?? expected ?? UUID().uuidString
+    }
 
     static func threadID(from value: JSONValue) -> String? {
         if let object = value.objectValue {

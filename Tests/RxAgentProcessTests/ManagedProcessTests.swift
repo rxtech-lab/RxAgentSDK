@@ -1,10 +1,40 @@
-#if os(macOS)
+#if os(macOS) || os(Linux)
+#if os(Linux)
+import Glibc
+#endif
 import Foundation
 import Testing
 @testable import RxAgentProcess
 
 @Suite("ManagedProcess")
 struct ManagedProcessTests {
+    @Test("A failed JSON-RPC reply stops a peer that keeps stdout open")
+    func brokenReplyPipe() async throws {
+        let child = try ManagedProcess.launch(
+            executable: "/bin/sh", arguments: ["-c", """
+                exec 0<&-
+                echo '{"id":1,"method":"session/request_permission"}'
+                exec /bin/sleep 8
+                """],
+            environment: [:], workingDirectory: "/")
+        let connection = JSONRPCConnection(process: child)
+        await connection.start(onRequest: { _, _ in .success(.null) })
+        #expect(await child.waitForExit() != 0)
+        await connection.close()
+    }
+
+    @Test("A supervised process cannot grow an unterminated line past the host limit")
+    func lineLimit() async throws {
+        let child = try ManagedProcess.launch(
+            executable: "/bin/sh", arguments: ["-c", "printf 'ok\\n1234567'; sleep 5"],
+            environment: ["PATH": "/usr/bin:/bin"], workingDirectory: "/",
+            maximumLineBytes: 5)
+        var received: [String] = []
+        for await line in child.stdoutLines() { received.append(line) }
+        #expect(received == ["ok"])
+        #expect(await child.waitForExit() != 0)
+    }
+
 
     @Test("Agent children start with SIGCHLD unblocked even on a masked worker")
     func childSignalMask() async throws {
@@ -17,6 +47,22 @@ struct ManagedProcessTests {
             try #require(pthread_sigmask(SIG_BLOCK, &blocked, &previous) == 0)
             defer { pthread_sigmask(SIG_SETMASK, &previous, nil) }
 
+            #if os(Linux)
+            let process = try ManagedProcess.launch(
+                executable: "/bin/sh",
+                arguments: ["-c", """
+                    while read -r key value; do
+                        if [ "$key" = SigBlk: ]; then
+                            [ "$value" = 0000000000000000 ]
+                            exit $?
+                        fi
+                    done < /proc/self/status
+                    exit 2
+                    """],
+                environment: ProcessInfo.processInfo.environment,
+                workingDirectory: FileManager.default.temporaryDirectory.path
+            )
+            #else
             let process = try ManagedProcess.launch(
                 executable: "/usr/bin/python3",
                 arguments: ["-I", "-c", """
@@ -26,6 +72,7 @@ struct ManagedProcessTests {
                 environment: ProcessInfo.processInfo.environment,
                 workingDirectory: FileManager.default.temporaryDirectory.path
             )
+            #endif
             var current = sigset_t()
             #expect(pthread_sigmask(SIG_SETMASK, nil, &current) == 0)
             #expect(sigismember(&current, SIGCHLD) == 1)
@@ -33,6 +80,25 @@ struct ManagedProcessTests {
         }()
         #expect(await process.waitForExit() == 0)
     }
+
+    #if os(Linux)
+    @Test("A broken pipe throws without changing the parent signal disposition")
+    func closedPipe() throws {
+        let pipe = Pipe()
+        try pipe.fileHandleForReading.close()
+        #expect(throws: POSIXError(.EPIPE)) {
+            try LineReader.writeLine("test", to: pipe.fileHandleForWriting)
+        }
+    }
+
+    @Test("A nonexistent job directory aborts the spawn")
+    func missingDirectory() {
+        #expect(throws: ProcessSpawnError.self) {
+            _ = try ManagedProcess.launch(executable: "/bin/true", arguments: [],
+                                          environment: [:], workingDirectory: "/missing-\(UUID())")
+        }
+    }
+    #endif
 
     @Test("Spawns, streams stdout lines, and exits")
     func spawnAndRead() async throws {
@@ -48,6 +114,18 @@ struct ManagedProcessTests {
 
         #expect(lines == ["one", "two", "three"])
         #expect(await process.waitForExit() == 0)
+    }
+
+    @Test("Output written before subscription is drained through the unterminated final line")
+    func finishedBeforeSubscription() async throws {
+        let child = try ManagedProcess.launch(
+            executable: "/bin/sh", arguments: ["-c", "printf 'first\\nlast'"],
+            environment: [:], workingDirectory: FileManager.default.temporaryDirectory.path
+        )
+        #expect(await child.waitForExit() == 0)
+        var lines: [String] = []
+        for await line in child.stdoutLines() { lines.append(line) }
+        #expect(lines == ["first", "last"])
     }
 
     @Test("Runs in the requested working directory")
@@ -154,7 +232,7 @@ struct ManagedProcessTests {
             environment: ProcessInfo.processInfo.environment,
             workingDirectory: "/tmp"
         )
-        let pid = await process!.pid
+        let pid = process!.pid
         try? await Task.sleep(for: .milliseconds(100))
         await process?.interrupt(graceSeconds: 0.2)
         process = nil

@@ -1,4 +1,4 @@
-#if os(macOS)
+#if os(macOS) || os(Linux)
 import Foundation
 import RxAgentCore
 
@@ -30,7 +30,10 @@ struct ClaudeWireDecoder: Sendable {
     mutating func decode(line: String) -> [AgentEvent] {
         let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let frame = JSONValue(jsonString: trimmed) else { return [] }
+        return decode(frame)
+    }
 
+    mutating func decode(_ frame: JSONValue) -> [AgentEvent] {
         // Any frame can carry the session id; grab the first one we see.
         if capturedSessionID == nil,
            let sessionID = frame["session_id"]?.stringValue ?? frame["sessionId"]?.stringValue {

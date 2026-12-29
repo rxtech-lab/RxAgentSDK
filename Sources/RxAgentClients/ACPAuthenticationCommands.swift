@@ -1,4 +1,4 @@
-#if os(macOS)
+#if os(macOS) || os(Linux)
 import Foundation
 
 public enum ACPAuthenticationCommands {
@@ -21,7 +21,12 @@ public enum ACPAuthenticationCommands {
             *) exec "$@" auth "$action" opencode ;;
         esac
         """
-        return ["/bin/zsh", "-c", script, "rxcode-opencode-account", action] + base
+        #if os(Linux)
+        let shell = "/bin/sh"
+        #else
+        let shell = "/bin/zsh"
+        #endif
+        return [shell, "-c", script, "rxcode-opencode-account", action] + base
     }
 
     public static func interactiveAuthEnvironment(_ environment: [String: String]) -> [String: String] {

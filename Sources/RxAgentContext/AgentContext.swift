@@ -1,5 +1,7 @@
 import Foundation
+#if canImport(FoundationModels)
 import FoundationModels
+#endif
 import RxAgentCore
 
 // MARK: - Context
@@ -115,6 +117,7 @@ public struct AgentContext: Sendable {
         return "### \(title)\n```\(language)\n\(contents)\n```"
     }
 
+    #if canImport(FoundationModels)
     /// One-way bridge for callers who also drive a `LanguageModelSession`.
     ///
     /// Cannot round-trip — `Instructions` has no text accessor — so this is an
@@ -122,6 +125,7 @@ public struct AgentContext: Sendable {
     public func instructions() -> FoundationModels.Instructions {
         Instructions(renderText())
     }
+    #endif
 }
 
 // MARK: - Builder
@@ -142,6 +146,7 @@ public enum AgentContextBuilder {
         AgentContext(segments: [.tool(tool)])
     }
 
+    #if canImport(FoundationModels)
     /// Lets a FoundationModels tool be written bare in the builder, next to the
     /// instructions that describe it.
     public static func buildExpression<T: FoundationModels.Tool>(
@@ -160,6 +165,7 @@ public enum AgentContextBuilder {
     public static func buildExpression(_ instructions: FoundationModels.Instructions) -> AgentContext {
         AgentContext()
     }
+    #endif
 
     public static func buildBlock(_ parts: AgentContext...) -> AgentContext {
         AgentContext(segments: parts.flatMap(\.segments))
