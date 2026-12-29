@@ -205,8 +205,50 @@ struct ManagedProcessTests {
         #expect(await process.sid == process.pid)
 
         await process.terminate(graceSeconds: 0.2)
-        try? await Task.sleep(for: .milliseconds(600))
+        let deadline = ContinuousClock.now + .seconds(3)
+        while await process.isRunning, ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(50))
+        }
         #expect(await process.isRunning == false)
+    }
+
+    @Test("Many concurrent long-running processes do not starve exit watching or stdout streaming")
+    func concurrentProcessesDoNotStarve() async throws {
+        var longLived: [ManagedProcess] = []
+        var readers: [Task<Void, Never>] = []
+        do {
+            for _ in 0..<12 {
+                let proc = try ManagedProcess.launch(
+                    executable: "/bin/sh",
+                    arguments: ["-c", "sleep 30"],
+                    environment: ProcessInfo.processInfo.environment,
+                    workingDirectory: "/tmp"
+                )
+                longLived.append(proc)
+                readers.append(Task {
+                    for await _ in proc.stdoutLines() {}
+                })
+            }
+
+            let probe = try ManagedProcess.launch(
+                executable: "/bin/sh",
+                arguments: ["-c", "echo ok"],
+                environment: ProcessInfo.processInfo.environment,
+                workingDirectory: "/tmp"
+            )
+            var lines: [String] = []
+            for await line in probe.stdoutLines() { lines.append(line) }
+            #expect(lines == ["ok"])
+            #expect(await probe.waitForExit() == 0)
+            #expect(await probe.isRunning == false)
+        } catch {
+            for proc in longLived { await proc.terminate(graceSeconds: 0.1) }
+            for task in readers { task.cancel() }
+            throw error
+        }
+        for proc in longLived { await proc.terminate(graceSeconds: 0.1) }
+        for proc in longLived { _ = await proc.waitForExit() }
+        for task in readers { task.cancel() }
     }
 
     @Test("interrupt stops a long-running child")

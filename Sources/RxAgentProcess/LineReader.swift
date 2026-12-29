@@ -23,8 +23,9 @@ public enum LineReader {
         AsyncStream { continuation in
             #if os(Linux)
             // A final pipe write can arrive with hangup, without a second
-            // readability notification. Drain through EOF off the actor pool.
-            ManagedProcess.blockingQueue.async {
+            // readability notification. Drain through EOF on a dedicated OS
+            // thread so long-lived streams never starve `blockingQueue`.
+            ManagedProcess.detachBlockingThread {
                 var buffer = Data()
                 defer { continuation.finish() }
                 while true {
