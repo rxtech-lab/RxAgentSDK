@@ -139,6 +139,10 @@ actor CodexTurnDecoder {
             }
             signalTurnEnd()
 
+        case "error" where params["willRetry"]?.boolValue == true:
+            // Codex is still running this turn. Signaling completion would close its connection.
+            return
+
         case "turn/failed", "error":
             didFail = true
             failureMessage = Self.firstString(params, ["message", "error"])
