@@ -1,4 +1,4 @@
-#if os(macOS)
+#if os(macOS) || os(Linux)
 import Foundation
 
 /// A spawned agent child process: its pipes, its descendant bookkeeping, and
@@ -8,12 +8,14 @@ import Foundation
 /// slightly different signal handling. One implementation, used by all three
 /// clients, is the main structural win of the extraction.
 public actor ManagedProcess {
-    public let pid: pid_t
+    public nonisolated let pid: pid_t
     /// Session id captured at spawn, while the root is definitely alive.
     /// `getsid` on a reaped pid returns -1, so it cannot be read later.
     public let sid: pid_t
 
     private let stdinHandle: FileHandle
+    private let inputLock = NSLock()
+    private let maximumLineBytes: Int?
     private let stdoutHandle: FileHandle
     private let stderrHandle: FileHandle
 
@@ -31,11 +33,18 @@ public actor ManagedProcess {
         arguments: [String],
         environment: [String: String],
         workingDirectory: String,
-        watchParentLifetime: Bool = true
+        watchParentLifetime: Bool = true,
+        maximumLineBytes: Int? = nil
     ) throws -> ManagedProcess {
         let stdin = Pipe()
         let stdout = Pipe()
         let stderr = Pipe()
+        #if os(macOS)
+        // A provider may close stdin while a permission response is in flight.
+        guard fcntl(stdin.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        #endif
 
         let pid = try ProcessSpawner.spawnInNewSession(
             executable: executable,
@@ -65,7 +74,8 @@ public actor ManagedProcess {
             pid: pid,
             stdinHandle: stdin.fileHandleForWriting,
             stdoutHandle: stdout.fileHandleForReading,
-            stderrHandle: stderr.fileHandleForReading
+            stderrHandle: stderr.fileHandleForReading,
+            maximumLineBytes: maximumLineBytes
         )
         Task { await process.start() }
         return process
@@ -75,11 +85,13 @@ public actor ManagedProcess {
         pid: pid_t,
         stdinHandle: FileHandle,
         stdoutHandle: FileHandle,
-        stderrHandle: FileHandle
+        stderrHandle: FileHandle,
+        maximumLineBytes: Int?
     ) {
         self.pid = pid
         self.sid = getsid(pid)
         self.stdinHandle = stdinHandle
+        self.maximumLineBytes = maximumLineBytes
         self.stdoutHandle = stdoutHandle
         self.stderrHandle = stderrHandle
     }
@@ -95,24 +107,25 @@ public actor ManagedProcess {
     /// Lines from the child's stdout. Call once — the underlying handle has a
     /// single readability handler.
     public nonisolated func stdoutLines() -> AsyncStream<String> {
-        LineReader.lines(from: stdoutHandle)
+        LineReader.lines(from: stdoutHandle, maximumLineBytes: maximumLineBytes) { [pid] in
+            ProcessSpawner.signal(SIGKILL, pgid: pid, escapees: [])
+        }
     }
 
-    /// Writes are `nonisolated` because `FileHandle` serializes them itself, and
-    /// the JSON-RPC layer needs to write from inside a synchronous continuation
-    /// body where it cannot await.
+    /// JSON-RPC requests and concurrent replies share stdin. Keep a multi-write
+    /// frame together and keep its descriptor valid until the last byte is sent.
     public nonisolated func write(jsonLine object: Any) throws {
-        try LineReader.writeJSONLine(object, to: stdinHandle)
+        try inputLock.withLock { try LineReader.writeJSONLine(object, to: stdinHandle) }
     }
 
     public nonisolated func write(line: String) throws {
-        try LineReader.writeLine(line, to: stdinHandle)
+        try inputLock.withLock { try LineReader.writeLine(line, to: stdinHandle) }
     }
 
     /// Close stdin so a CLI reading `--input-format stream-json` knows the turn
     /// is over and can flush and exit.
     public nonisolated func closeStdin() {
-        try? stdinHandle.close()
+        inputLock.withLock { try? stdinHandle.close() }
     }
 
     public func collectedStderr() -> String {
@@ -260,7 +273,7 @@ public actor ManagedProcess {
         descendantTracker = nil
         stdoutHandle.readabilityHandler = nil
         stderrHandle.readabilityHandler = nil
-        try? stdinHandle.close()
+        closeStdin()
     }
 }
 #endif

@@ -1,4 +1,4 @@
-#if os(macOS)
+#if os(macOS) || os(Linux)
 import Foundation
 import RxAgentBridge
 import RxAgentCore
@@ -12,6 +12,23 @@ import RxAgentProcess
 /// conversation. (`session/load` exists but replays the whole history as
 /// updates, which would duplicate every message in the transcript.)
 public struct ACPClient: AgentClient {
+    public enum SessionPolicy: Sendable {
+        /// Keep a process alive while the desktop thread is open.
+        case pooled
+        /// The host owns the job environment and supplies MCP definitions in
+        /// ACP format. Restore the requested session or fail, never access host
+        /// files on behalf of the child, and tear down after the turn.
+        case singleJob(mcpServers: [JSONValue])
+
+        var isSingleJob: Bool {
+            if case .singleJob = self { return true }
+            return false
+        }
+    }
+
+    public var sessionPolicy: SessionPolicy = .pooled
+    public var processLauncher: AgentProcessLauncher?
+
     public enum Launch: Sendable, Hashable, Codable {
         case binary(path: String, args: [String])
         case npx(package: String, args: [String])
@@ -216,6 +233,9 @@ public struct ACPClient: AgentClient {
     /// Named accounts inherit the host's executable search path and locale
     /// without inheriting its provider tokens or configuration directories.
     func launchEnvironment(extra: [String: String] = [:]) async -> [String: String] {
+        if processLauncher != nil || sessionPolicy.isSingleJob {
+            return environmentOverrides.merging(extra) { _, supplied in supplied }
+        }
         var environment = await ShellEnvironment.shared.environment()
         if sessionScope != nil {
             let keep: Set<String> = [
@@ -262,6 +282,11 @@ public struct ACPClient: AgentClient {
     ) async {
         continuation.yield(.turnStarted(turnID: request.turnID))
 
+        if sessionPolicy.isSingleJob, !(await runtime.beginJob(threadID: request.threadID)) {
+            continuation.yield(.failed(.protocolViolation("An ACP job is already active on this thread.")))
+            continuation.finish()
+            return
+        }
         do {
             let session = try await runtime.session(
                 for: request,
@@ -305,6 +330,9 @@ public struct ACPClient: AgentClient {
             }
         }
 
+        if sessionPolicy.isSingleJob {
+            await runtime.finishJob(threadID: request.threadID, turnID: request.turnID)
+        }
         continuation.finish()
     }
 
@@ -312,6 +340,9 @@ public struct ACPClient: AgentClient {
     /// pooled session the agent already saw it, so only a fresh session pays
     /// the cost.
     private func composePrompt(_ request: AgentSendRequest, isNewSession: Bool) -> String {
+        if sessionPolicy.isSingleJob, !request.contextText.isEmpty {
+            return "\(request.contextText)\n\n\(request.prompt)"
+        }
         guard isNewSession, !request.contextText.isEmpty else { return request.prompt }
         return "\(request.contextText)\n\n---\n\n\(request.prompt)"
     }

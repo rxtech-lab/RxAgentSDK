@@ -1,4 +1,4 @@
-#if os(macOS)
+#if os(macOS) || os(Linux)
 import Foundation
 
 /// Resolves the PATH and binaries a GUI-launched process would otherwise miss.
@@ -22,6 +22,11 @@ public actor ShellEnvironment {
     public func resolvedPath() async -> String {
         if let cachedPath { return cachedPath }
 
+        #if os(Linux)
+        // Services supply a controlled PATH. Do not run a user's interactive
+        // shell or prepend GUI development directories on a headless host.
+        return ProcessInfo.processInfo.environment["PATH"] ?? "/usr/local/bin:/usr/bin:/bin"
+        #else
         var entries: [String] = []
         var seen: Set<String> = []
         func add(_ entry: String) {
@@ -61,6 +66,7 @@ public actor ShellEnvironment {
         let combined = entries.joined(separator: ":")
         cachedPath = combined
         return combined
+        #endif
     }
 
     /// The full environment for a spawned child: the GUI environment with PATH
@@ -120,6 +126,10 @@ public actor ShellEnvironment {
         if let cached = binaryCache[name] { return cached }
 
         let fileManager = FileManager.default
+        #if os(Linux)
+        let path = await resolvedPath()
+        let candidates = extraCandidates + path.split(separator: ":").filter { $0.hasPrefix("/") }.map { "\($0)/\(name)" }
+        #else
         let home = fileManager.homeDirectoryForCurrentUser.path
         let candidates = extraCandidates + [
             "/opt/homebrew/bin/\(name)",
@@ -129,6 +139,7 @@ public actor ShellEnvironment {
             "\(home)/.bun/bin/\(name)",
         ]
 
+        #endif
         for candidate in candidates {
             let resolved = (try? fileManager.destinationOfSymbolicLink(atPath: candidate)) ?? candidate
             let absolute = resolved.hasPrefix("/")
@@ -140,6 +151,7 @@ public actor ShellEnvironment {
             }
         }
 
+        #if os(macOS)
         let path = await resolvedPath()
         if let output = try? await run("/usr/bin/env", arguments: ["which", name], path: path) {
             let found = output.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -149,6 +161,7 @@ public actor ShellEnvironment {
             }
         }
 
+        #endif
         return nil
     }
 

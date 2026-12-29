@@ -6,17 +6,7 @@ import RxAgentProcess
 /// Installs native macOS distributions into the managed CLI directory. Older
 /// versions use npm. Install and update leave external installations untouched.
 public actor AgentRuntimeInstaller {
-    public enum Runtime: String, Sendable {
-        case claude
-        case codex
-
-        public var package: String {
-            switch self {
-            case .claude: "@anthropic-ai/claude-code"
-            case .codex: "@openai/codex"
-            }
-        }
-    }
+    public typealias Runtime = NativeAgentRuntime.Runtime
 
     public enum InstallError: LocalizedError {
         case npmMissing

@@ -1,3 +1,4 @@
+import CoreFoundation
 import Foundation
 
 /// A type-safe representation of arbitrary JSON values.

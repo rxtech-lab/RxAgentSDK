@@ -11,6 +11,17 @@ on:
   workflow_dispatch:
 
 jobs:
+  test-linux:
+    name: Headless SDK (Linux)
+    strategy:
+      matrix:
+        runner: [ubuntu-22.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    container: swift:6.2-jammy
+    steps:
+      - uses: actions/checkout@v7
+      - run: swift test
+
   test-macos:
     name: swift test (macOS)
     runs-on: [self-hosted, regular]

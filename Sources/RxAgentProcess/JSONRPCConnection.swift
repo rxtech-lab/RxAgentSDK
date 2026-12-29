@@ -1,4 +1,4 @@
-#if os(macOS)
+#if os(macOS) || os(Linux)
 import Foundation
 import RxAgentCore
 
@@ -49,7 +49,8 @@ public actor JSONRPCConnection {
     /// Begin reading. Handlers serve inbound calls from the agent.
     public func start(
         onRequest: RequestHandler? = nil,
-        onNotification: NotificationHandler? = nil
+        onNotification: NotificationHandler? = nil,
+        onDisconnect: (@Sendable () async -> Void)? = nil
     ) {
         requestHandler = onRequest
         notificationHandler = onNotification
@@ -61,6 +62,7 @@ public actor JSONRPCConnection {
                 await self.handle(line: line)
             }
             await self?.finishPendingWithDisconnect()
+            await onDisconnect?()
         }
     }
 
@@ -190,7 +192,13 @@ public actor JSONRPCConnection {
             if let data = error.data { errorObject["data"] = data }
             response["error"] = .object(errorObject)
         }
-        try? process.write(jsonLine: JSONValue.object(response).anyValue)
+        do {
+            try process.write(jsonLine: JSONValue.object(response).anyValue)
+        } catch {
+            // A peer that cannot receive the reply may wait on it forever.
+            // Termination also disconnects callers awaiting outbound requests.
+            await process.terminate()
+        }
     }
 
     private func deliver(response: JSONValue, id: JSONValue) {
@@ -209,6 +217,7 @@ public actor JSONRPCConnection {
     /// Fail every in-flight request when the child's stdout closes, so callers
     /// don't hang forever on a dead process.
     private func finishPendingWithDisconnect() {
+        isClosed = true
         let stderr = ""
         for (_, continuation) in pending {
             continuation.resume(throwing: AgentError.processExited(code: -1, stderr: stderr))

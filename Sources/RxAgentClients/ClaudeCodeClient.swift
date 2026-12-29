@@ -1,4 +1,4 @@
-#if os(macOS)
+#if os(macOS) || os(Linux)
 import Foundation
 import RxAgentBridge
 import RxAgentCore
@@ -11,6 +11,11 @@ public struct ClaudeCodeClient: AgentClient {
     public var provider: AgentProvider { .claudeCode }
     public let capabilities: AgentCapabilities
     public var sessionScope: String? { accountDirectory?.standardizedFileURL.path }
+
+    /// Send approvals over the CLI pipes when the child cannot reach a host HTTP hook.
+    public var usesStdioPermissions = false
+    /// A host launcher receives exactly the environment supplied to this client.
+    public var processLauncher: AgentProcessLauncher?
 
     /// Tools pre-approved via `--allowedTools`, so internal agent mechanics
     /// (Read/Grep/Task) don't each cost an approval round trip.
@@ -137,7 +142,9 @@ public struct ClaudeCodeClient: AgentClient {
         // Approval hooks and MCP servers both need files on disk for this turn.
         let session: ClaudeTurnFiles
         do {
-            session = try ClaudeTurnFiles(request: request, preapprovedTools: preapprovedTools)
+            session = try ClaudeTurnFiles(
+                request: request, preapprovedTools: preapprovedTools, usesStdioPermissions: usesStdioPermissions
+            )
             try await session.stageHooks(request: request)
         } catch {
             continuation.yield(.failed(.protocolViolation("could not stage turn config: \(error)")))
@@ -150,8 +157,8 @@ public struct ClaudeCodeClient: AgentClient {
 
         let process: ManagedProcess
         do {
-            let environment = try await launchEnvironment()
-            process = try ManagedProcess.launch(
+            let environment = processLauncher == nil ? try await launchEnvironment() : environmentOverrides
+            process = try (processLauncher ?? .standard).launch(
                 executable: binary,
                 arguments: arguments,
                 environment: environment,
@@ -165,7 +172,8 @@ public struct ClaudeCodeClient: AgentClient {
 
         // A stop that landed while the child was launching found nothing to
         // signal; honour it here, before the prompt is ever written.
-        guard await runtime.register(turnID: request.turnID, process: process, runToken: session.runToken),
+        guard await runtime.register(turnID: request.turnID, process: process,
+                                     runToken: usesStdioPermissions ? "" : session.runToken),
               !Task.isCancelled
         else {
             await runtime.remove(turnID: request.turnID)
@@ -195,11 +203,29 @@ public struct ClaudeCodeClient: AgentClient {
 
         var decoder = ClaudeWireDecoder()
         var sawResult = false
+        var protocolFailure: AgentError?
 
         for await line in process.stdoutLines() {
             if Task.isCancelled { break }
-            for event in decoder.decode(line: line) {
-                if case .sessionStarted(let started) = event {
+            guard let frame = JSONValue(jsonString: line) else { continue }
+            if usesStdioPermissions {
+                let type = frame["type"]?.stringValue
+                if type == "control_request" || type == "control_cancel_request" {
+                    do {
+                        try await runtime.handleControl(frame, request: request, clientID: id, continuation: continuation)
+                    } catch {
+                        protocolFailure = .protocolViolation("Invalid Claude permission exchange")
+                        break
+                    }
+                    continue
+                }
+                if type == "result", frame["is_error"]?.boolValue == nil {
+                    protocolFailure = .protocolViolation("Missing Claude result status")
+                    break
+                }
+            }
+            for event in decoder.decode(frame) {
+                if !usesStdioPermissions, case .sessionStarted(let started) = event {
                     await ApprovalServer.shared.recordReportedMode(
                         runToken: session.runToken,
                         mode: started.permissionMode
@@ -224,8 +250,12 @@ public struct ClaudeCodeClient: AgentClient {
 
         if Task.isCancelled {
             continuation.yield(.failed(.cancelled))
+        } else if let protocolFailure {
+            continuation.yield(.failed(protocolFailure))
         } else if !sawResult {
-            // stdout closed without a result frame: the CLI died mid-turn.
+            // A wrapper may close stdout but keep waiting for input. A
+            // supervised turn can no longer complete once that pipe closes.
+            if usesStdioPermissions { await process.terminate() }
             let stderr = await process.collectedStderr()
             let code = await process.waitForExit()
             continuation.yield(.failed(.processExited(code: code, stderr: stderr)))
@@ -296,7 +326,9 @@ public struct ClaudeCodeClient: AgentClient {
             arguments += ["--permission-mode", effectiveMode.rawValue]
         }
 
-        if !effectiveMode.skipsHookPipeline {
+        if usesStdioPermissions {
+            arguments += ["--permission-prompt-tool", "stdio"]
+        } else if !effectiveMode.skipsHookPipeline {
             let allowed = Self.allowedToolArgument(for: request, preapproved: preapprovedTools)
             if !allowed.isEmpty {
                 arguments += ["--allowedTools", allowed.joined(separator: ",")]
@@ -410,6 +442,7 @@ public struct ClaudeCodeClient: AgentClient {
 actor ClaudeRuntime {
     private var processes: [UUID: ManagedProcess] = [:]
     private var runTokens: [UUID: String] = [:]
+    private var pendingPermissions: [UUID: (id: String, task: Task<Void, Never>)] = [:]
     /// User frames written to each turn's stdin: the prompt plus every steer.
     private var writtenUserMessages: [UUID: Int] = [:]
     /// Turns whose stdin is closed; a steer to one of these is declined.
@@ -432,11 +465,79 @@ actor ClaudeRuntime {
     }
 
     func remove(turnID: UUID) {
+        pendingPermissions.removeValue(forKey: turnID)?.task.cancel()
         processes.removeValue(forKey: turnID)
         runTokens.removeValue(forKey: turnID)
         cancelled.remove(turnID)
         writtenUserMessages.removeValue(forKey: turnID)
         closedStdin.remove(turnID)
+    }
+
+    /// Resolve outside the reader so a cancelled request or child exit can
+    /// still be observed while the user decides. Only one approval can be live
+    /// per turn. A second request never inherits the first one's decision.
+    func handleControl(
+        _ frame: JSONValue, request: AgentSendRequest, clientID: AgentClientID,
+        continuation: AsyncStream<AgentEvent>.Continuation
+    ) throws {
+        let turnID = request.turnID
+        guard let id = frame["request_id"]?.stringValue, !id.isEmpty else {
+            throw AgentError.protocolViolation("Missing Claude control request ID")
+        }
+        if frame["type"]?.stringValue == "control_cancel_request" {
+            if pendingPermissions[turnID]?.id == id {
+                pendingPermissions.removeValue(forKey: turnID)?.task.cancel()
+            }
+            return
+        }
+        guard let control = frame["request"]?.objectValue else {
+            throw AgentError.protocolViolation("Missing Claude control request")
+        }
+        guard pendingPermissions[turnID] == nil,
+              control["subtype"]?.stringValue == "can_use_tool",
+              let name = control["tool_name"]?.stringValue, !name.isEmpty,
+              name != "AskUserQuestion", request.permitsTool(named: name),
+              let input = control["input"]?.objectValue else {
+            try reply(turnID: turnID, id: id, decision: .deny, input: [:])
+            return
+        }
+        let permission = PermissionRequest(
+            id: id, toolName: name, toolInput: input,
+            mode: request.planMode ? .plan : request.permissionMode,
+            threadID: request.threadID, clientID: clientID
+        )
+        continuation.yield(.permissionRequested(permission))
+        let task = Task {
+            let decision = await request.permissions.resolve(permission)
+            guard !Task.isCancelled else { return }
+            pendingPermissions.removeValue(forKey: turnID)
+            do {
+                try reply(turnID: turnID, id: id, decision: decision, input: input)
+            } catch {
+                // A broken pipe cannot complete the approval exchange.
+                await processes[turnID]?.terminate()
+            }
+        }
+        pendingPermissions[turnID] = (id, task)
+    }
+
+    private func reply(turnID: UUID, id: String, decision: PermissionDecision, input: [String: JSONValue]) throws {
+        guard let process = processes[turnID], !closedStdin.contains(turnID) else {
+            throw AgentError.protocolViolation("stdin is closed")
+        }
+        let result: JSONValue
+        if case .allowWithInput(let updated) = decision {
+            result = ["behavior": "allow", "updatedInput": updated]
+        } else if decision.isAllowed {
+            result = ["behavior": "allow", "updatedInput": .object(input)]
+        } else {
+            result = ["behavior": "deny", "message": .string(decision.reason ?? "Declined")]
+        }
+        let response: JSONValue = [
+            "type": "control_response",
+            "response": ["subtype": "success", "request_id": .string(id), "response": result],
+        ]
+        try process.write(line: response.jsonString)
     }
 
     /// Writes the turn's prompt. Throws when the CLI already died.
@@ -474,6 +575,7 @@ actor ClaudeRuntime {
         guard let process = processes[turnID], !closedStdin.contains(turnID) else { return }
         let written = writtenUserMessages[turnID] ?? 0
         if replayedUserMessages > 0, replayedUserMessages < written { return }
+        pendingPermissions.removeValue(forKey: turnID)?.task.cancel()
         closedStdin.insert(turnID)
         process.closeStdin()
     }
@@ -481,6 +583,7 @@ actor ClaudeRuntime {
     /// Interrupts the turn's child and waits for it to actually exit, so a
     /// following `--resume` never shares the session with a dying process.
     func cancel(turnID: UUID) async {
+        pendingPermissions.removeValue(forKey: turnID)?.task.cancel()
         runTokens.removeValue(forKey: turnID)
         guard let process = processes.removeValue(forKey: turnID) else {
             cancelled.insert(turnID)

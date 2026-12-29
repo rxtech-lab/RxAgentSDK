@@ -1,3 +1,4 @@
+#if canImport(FoundationModels)
 import Foundation
 import FoundationModels
 import RxAgentCore
@@ -74,3 +75,4 @@ public extension AnyAgentTool {
         return content.jsonString
     }
 }
+#endif

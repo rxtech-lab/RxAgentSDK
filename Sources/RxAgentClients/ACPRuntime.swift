@@ -1,4 +1,4 @@
-#if os(macOS)
+#if os(macOS) || os(Linux)
 import Foundation
 import RxAgentBridge
 import RxAgentCore
@@ -53,6 +53,19 @@ actor ACPRuntime {
     private var prompting = Set<UUID>()
     private var pendingSteers: [UUID: Task<JSONValue?, Never>] = [:]
     private var cancelledTurns: Set<UUID> = []
+    private var jobs: Set<AgentThreadID> = []
+
+    func beginJob(threadID: AgentThreadID) -> Bool {
+        guard entries[threadID] == nil, !turnThreads.values.contains(threadID) else { return false }
+        return jobs.insert(threadID).inserted
+    }
+
+    func finishJob(threadID: AgentThreadID, turnID: UUID) async {
+        await end(threadID: threadID)
+        turnThreads.removeValue(forKey: turnID)
+        cancelledTurns.remove(turnID)
+        jobs.remove(threadID)
+    }
 
     // MARK: - Session acquisition
 
@@ -62,6 +75,10 @@ actor ACPRuntime {
         continuation: AsyncStream<AgentEvent>.Continuation,
         applyMode: Bool = true
     ) async throws -> ACPSession {
+        let singleJob = client.sessionPolicy.isSingleJob
+        if !singleJob, jobs.contains(request.threadID) {
+            throw AgentError.protocolViolation("An ACP job is already active on this thread.")
+        }
         if cancelledTurns.remove(request.turnID) != nil || Task.isCancelled {
             throw CancellationError()
         }
@@ -74,7 +91,10 @@ actor ACPRuntime {
             authMethodID: client.authenticationMethodID,
             environment: client.environmentOverrides
         )
-        let effectiveMode: PermissionMode = request.planMode ? .plan : request.permissionMode
+        // A managed job may request the provider's own Auto review. Escalations
+        // still require a decision from the host, including on resumed sessions.
+        let requested: PermissionMode = request.planMode ? .plan : request.permissionMode
+        let effectiveMode: PermissionMode = singleJob && requested != .auto ? .default : requested
 
         // Reuse the pooled process only when it's still alive AND belongs to
         // the same account scope, client configuration, and working directory.
@@ -121,14 +141,15 @@ actor ACPRuntime {
         }
         let environment = await client.launchEnvironment(extra: overrides)
 
-        let process = try ManagedProcess.launch(
+        try Task.checkCancellation()
+        let process = try (client.processLauncher ?? .standard).launch(
             executable: executable,
             arguments: baseArguments,
             environment: environment,
             workingDirectory: request.workingDirectory.path
         )
 
-        let decoder = ACPUpdateDecoder(clientID: client.id)
+        let decoder = ACPUpdateDecoder(clientID: client.id, singleJob: singleJob)
         let connection = JSONRPCConnection(process: process)
         await connection.start(
             onRequest: { method, params in
@@ -143,14 +164,15 @@ actor ACPRuntime {
         //    ask us to read and write files on its behalf.
         let initResult: JSONValue
         do {
+            let clientCapabilities: JSONValue = singleJob ? .object([:]) : .object([
+                "fs": .object([
+                    "readTextFile": .bool(client.readTextFileCapability),
+                    "writeTextFile": .bool(client.writeTextFileCapability),
+                ]),
+            ])
             initResult = try await connection.request("initialize", params: .object([
                 "protocolVersion": .number(1),
-                "clientCapabilities": .object([
-                    "fs": .object([
-                        "readTextFile": .bool(client.readTextFileCapability),
-                        "writeTextFile": .bool(client.writeTextFileCapability),
-                    ]),
-                ]),
+                "clientCapabilities": clientCapabilities,
             ]))
         } catch {
             let stderr = await process.collectedStderr()
@@ -164,7 +186,9 @@ actor ACPRuntime {
         let supportsHTTP = Self.supports(transport: "http", in: initResult)
         let supportsSSE = Self.supports(transport: "sse", in: initResult)
         let capabilities = initResult["agentCapabilities"]
-        let restoreMethod: String? = if capabilities?["sessionCapabilities"]?["resume"]?.objectValue != nil {
+        let restoreMethod: String? = if singleJob {
+            "session/load"
+        } else if capabilities?["sessionCapabilities"]?["resume"]?.objectValue != nil {
             "session/resume"
         } else if capabilities?["loadSession"]?.boolValue == true {
             "session/load"
@@ -174,12 +198,32 @@ actor ACPRuntime {
 
         do {
             // Restore an existing session when supported, or create a new session.
-            let mcpServers = MCPConfigRenderer.acpServers(
-                servers: request.mcpServers,
-                toolServer: request.toolServer,
-                supportsHTTP: supportsHTTP,
-                supportsSSE: supportsSSE
-            )
+            let mcpServers: [JSONValue]
+            switch client.sessionPolicy {
+            case .pooled:
+                mcpServers = MCPConfigRenderer.acpServers(
+                    servers: request.mcpServers,
+                    toolServer: request.toolServer,
+                    supportsHTTP: supportsHTTP,
+                    supportsSSE: supportsSSE
+                )
+            case .singleJob(let servers):
+                for server in servers {
+                    guard let type = server["type"]?.stringValue, type != "stdio",
+                          !Self.supports(transport: type, in: initResult) else { continue }
+                    let name = server["name"]?.stringValue ?? "this server"
+                    throw AgentError.protocolViolation(
+                        "\(client.displayName) does not support \(type.uppercased()) MCP. Disable \(name) or choose a compatible client."
+                    )
+                }
+                mcpServers = servers
+                if let method = client.authenticationMethodID {
+                    try await connection.request("authenticate", params: .object(["methodId": .string(method)]))
+                }
+                if request.resumeSessionID?.isEmpty == true {
+                    throw AgentError.protocolViolation("Cannot load an empty ACP session ID.")
+                }
+            }
             var loadedExisting = false
             let newResult: JSONValue
             let agentSessionID: String
@@ -193,7 +237,7 @@ actor ACPRuntime {
                 do {
                     do {
                         newResult = try await connection.request(restoreMethod, params: restoreParams)
-                    } catch let error as JSONRPCConnection.JSONRPCError where error.code == -32000 {
+                    } catch let error as JSONRPCConnection.JSONRPCError where !singleJob && error.code == -32000 {
                         guard let method = client.authenticationMethodID,
                               ACPAuthMethod.parse(initializeResult: initResult).contains(where: {
                                   $0.id == method && $0.kind == .agent
@@ -208,6 +252,11 @@ actor ACPRuntime {
                     throw AgentError.acpSessionRestoreFailed(sessionID: resumeID, message: String(describing: error))
                 }
                 agentSessionID = newResult["sessionId"]?.stringValue ?? resumeID
+                guard !singleJob || agentSessionID == resumeID else {
+                    throw AgentError.acpSessionRestoreFailed(
+                        sessionID: resumeID, message: "The ACP client restored a different session."
+                    )
+                }
                 loadedExisting = true
             } else {
                 let params = JSONValue.object([
@@ -216,7 +265,7 @@ actor ACPRuntime {
                 ])
                 do {
                     newResult = try await connection.request("session/new", params: params)
-                } catch let error as JSONRPCConnection.JSONRPCError where error.code == -32000 {
+                } catch let error as JSONRPCConnection.JSONRPCError where !singleJob && error.code == -32000 {
                     // Some agents require authentication on each new process.
                     // Retry once, only for an explicitly chosen, still-advertised
                     // agent flow. Terminal and environment methods stay interactive.
@@ -228,7 +277,7 @@ actor ACPRuntime {
                     try await connection.request("authenticate", params: .object(["methodId": .string(method)]))
                     newResult = try await connection.request("session/new", params: params)
                 }
-                guard let id = newResult["sessionId"]?.stringValue else {
+                guard let id = newResult["sessionId"]?.stringValue, !id.isEmpty else {
                     await connection.close()
                     await process.terminate()
                     throw AgentError.protocolViolation("session/new returned no sessionId")
@@ -240,7 +289,7 @@ actor ACPRuntime {
                 continuation.yield(.modelsDiscovered(models))
             }
 
-            let selection = ACPModelSelection.parse(newResult)
+            let selection = ACPModelSelection.parse(newResult, singleJob: singleJob)
             var entry = Entry(
                 process: process,
                 connection: connection,
@@ -256,7 +305,7 @@ actor ACPRuntime {
                 reasoning: ACPReasoningSelection.parse(newResult),
                 clientDisplayName: client.displayName
             )
-            try await applyModel(request.model, to: &entry)
+            try await applyModel(request.model, to: &entry, singleJob: singleJob)
             if applyMode {
                 try await applyPermissionMode(effectiveMode, to: &entry, forceReapply: loadedExisting)
             }
@@ -280,19 +329,23 @@ actor ACPRuntime {
         }
     }
 
-    private func applyModel(_ requested: String?, to entry: inout Entry) async throws {
+    private func applyModel(_ requested: String?, to entry: inout Entry, singleJob: Bool = false) async throws {
         let explicit = requested.flatMap { $0.isEmpty ? nil : $0 }
-        let target = explicit ?? entry.defaultModel
-        guard target != entry.activeModel else { return }
-        guard let target, let selection = entry.modelSelection else {
+        let target = singleJob ? explicit : explicit ?? entry.defaultModel
+        guard singleJob ? target != nil : target != entry.activeModel else { return }
+        let selection = entry.modelSelection
+        guard let target, singleJob || selection != nil else {
             throw AgentError.protocolViolation("This ACP client did not advertise support for changing models.")
         }
-        guard selection.options.contains(where: { $0.id == target }) else {
+        let advertised = selection?.options.contains(where: { $0.id == target }) == true
+        guard singleJob || advertised else {
             throw AgentError.protocolViolation("The ACP client does not offer model '\(target)'. Refresh its model list.")
         }
         var params: [String: JSONValue] = ["sessionId": .string(entry.agentSessionID)]
         let method: String
-        if let configID = selection.configID {
+        // Antigravity exposes effort variants in its native list but only base
+        // model IDs in the config selector. Variants use the legacy method.
+        if let configID = selection?.configID, entry.context.clientID != .antigravity || advertised {
             method = "session/set_config_option"
             params["configId"] = .string(configID)
             params["value"] = .string(target)
@@ -396,7 +449,7 @@ actor ACPRuntime {
     }
 
     func updatePermissionMode(threadID: AgentThreadID, mode: PermissionMode) async {
-        guard var entry = entries[threadID] else { return }
+        guard !jobs.contains(threadID), var entry = entries[threadID] else { return }
         await entry.decoder.updatePermissionMode(mode)
         try? await applyPermissionMode(mode, to: &entry, forceReapply: false)
         entries[threadID] = entry
@@ -548,6 +601,10 @@ actor ACPRuntime {
             cancelledTurns.insert(turnID)
             return
         }
+        if jobs.contains(threadID) {
+            await end(threadID: threadID)
+            return
+        }
         // Cancel the turn but keep the process — the conversation lives in it.
         try? await entry.connection.notify("session/cancel", params: .object([
             "sessionId": .string(entry.agentSessionID),
@@ -613,9 +670,10 @@ struct ACPModelSelection: Sendable {
     let currentModel: String?
     let options: [AgentModelOption]
 
-    static func parse(_ result: JSONValue) -> Self? {
+    static func parse(_ result: JSONValue, singleJob: Bool = false) -> Self? {
         for config in result["configOptions"]?.arrayValue ?? [] {
-            guard config["category"]?.stringValue == "model",
+            let category = config["category"]?.stringValue ?? (singleJob ? config["id"]?.stringValue : nil)
+            guard category == "model",
                   config["type"]?.stringValue == "select",
                   let id = config["id"]?.stringValue else { continue }
             let options = (config["options"]?.arrayValue ?? []).flatMap { entry in
@@ -624,6 +682,9 @@ struct ACPModelSelection: Sendable {
                     return AgentModelOption(id: id, displayName: value["name"]?.stringValue ?? id,
                         modelDescription: value["description"]?.stringValue)
                 }
+            }
+            if singleJob, options.isEmpty, result["models"]?["availableModels"]?.arrayValue?.isEmpty == false {
+                break
             }
             return Self(configID: id, currentModel: config["currentValue"]?.stringValue, options: unique(options))
         }

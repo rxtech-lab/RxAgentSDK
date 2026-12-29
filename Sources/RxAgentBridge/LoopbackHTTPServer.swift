@@ -1,5 +1,9 @@
-#if os(macOS)
+#if os(macOS) || os(Linux)
+import Dispatch
 import Foundation
+#if os(Linux)
+import Glibc
+#endif
 
 /// A minimal HTTP/1.1 server bound to 127.0.0.1.
 ///
@@ -79,6 +83,12 @@ public actor LoopbackHTTPServer {
                     }
                 }
                 guard connectionFD >= 0 else { return }
+                #if os(Linux)
+                guard fcntl(connectionFD, F_SETFD, FD_CLOEXEC) == 0 else {
+                    close(connectionFD)
+                    return
+                }
+                #endif
                 queue.async { Self.serve(connectionFD: connectionFD, handler: handler) }
             }
             source.setCancelHandler { close(fd) }
@@ -98,14 +108,20 @@ public actor LoopbackHTTPServer {
     }
 
     private static func bind(port: UInt16) -> Int32? {
+        #if os(Linux)
+        let fd = socket(AF_INET, Int32(SOCK_STREAM.rawValue | SOCK_CLOEXEC.rawValue), 0)
+        #else
         let fd = socket(AF_INET, SOCK_STREAM, 0)
+        #endif
         guard fd >= 0 else { return nil }
 
         var reuse: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+        #if os(macOS)
         // Otherwise a client vanishing mid-write raises SIGPIPE and kills the host app.
         var noSignal: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSignal, socklen_t(MemoryLayout<Int32>.size))
+        #endif
 
         var address = sockaddr_in()
         address.sin_family = sa_family_t(AF_INET)
@@ -114,7 +130,11 @@ public actor LoopbackHTTPServer {
 
         let bindResult = withUnsafePointer(to: &address) { pointer in
             pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                #if os(Linux)
+                Glibc.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                #else
                 Foundation.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                #endif
             }
         }
         guard bindResult == 0, listen(fd, 32) == 0 else {
@@ -133,9 +153,11 @@ public actor LoopbackHTTPServer {
         var timeout = timeval(tv_sec: 30, tv_usec: 0)
         setsockopt(connectionFD, SOL_SOCKET, SO_RCVTIMEO, &timeout,
                    socklen_t(MemoryLayout<timeval>.size))
+        #if os(macOS)
         var noSignal: Int32 = 1
         setsockopt(connectionFD, SOL_SOCKET, SO_NOSIGPIPE, &noSignal,
                    socklen_t(MemoryLayout<Int32>.size))
+        #endif
 
         guard let request = readRequest(from: connectionFD) else {
             close(connectionFD)
@@ -206,7 +228,11 @@ public actor LoopbackHTTPServer {
             guard let base = raw.baseAddress else { return }
             var offset = 0
             while offset < raw.count {
+                #if os(Linux)
+                let written = send(fd, base + offset, raw.count - offset, Int32(MSG_NOSIGNAL))
+                #else
                 let written = Foundation.write(fd, base + offset, raw.count - offset)
+                #endif
                 if written <= 0 { return }
                 offset += written
             }
