@@ -23,6 +23,22 @@ struct ManagedProcessTests {
         await connection.close()
     }
 
+    @Test("Large fragmented lines preserve UTF-8, empty lines and the final partial line")
+    func fragmentedLines() async throws {
+        let pipe = Pipe()
+        let large = String(repeating: "A", count: 1024 * 1024 - 1) + "🌙"
+        let lines = LineReader.lines(from: pipe.fileHandleForReading, maximumLineBytes: large.utf8.count)
+        let output = Data((large + "\n\nnext\nlast").utf8)
+        let writer = pipe.fileHandleForWriting
+        for start in stride(from: 0, to: output.count, by: 16 * 1024) {
+            try writer.write(contentsOf: output[start..<min(start + 16 * 1024, output.count)])
+        }
+        try writer.close()
+        var received: [String] = []
+        for await line in lines { received.append(line) }
+        #expect(received == [large, "", "next", "last"])
+    }
+
     @Test("A supervised process cannot grow an unterminated line past the host limit")
     func lineLimit() async throws {
         let child = try ManagedProcess.launch(
