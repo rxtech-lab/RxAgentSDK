@@ -63,21 +63,27 @@ public enum LineReader {
     private static func consume(_ chunk: Data, buffer: inout Data,
                                 to continuation: AsyncStream<String>.Continuation,
                                 limit: Int?, onOverflow: () -> Void) -> Bool {
-        buffer.append(chunk)
-        while let index = buffer.firstIndex(of: 0x0A) {
-            if let limit, index - buffer.startIndex > limit {
-                onOverflow()
-                return false
+        // The buffered prefix has already been scanned. Search only the new
+        // bytes, keeping partial UTF-8 sequences intact until the line ends.
+        chunk.withUnsafeBytes { bytes in
+            guard let base = bytes.baseAddress else { return true }
+            var start = 0
+            while start < bytes.count {
+                let newline = memchr(base + start, 0x0A, bytes.count - start)
+                let end = newline.map { base.distance(to: $0) } ?? bytes.count
+                if let limit, buffer.count + (end - start) > limit {
+                    onOverflow()
+                    return false
+                }
+                buffer.append(contentsOf: bytes[start..<end])
+                guard newline != nil else { break }
+                let line = String(data: buffer, encoding: .utf8)
+                buffer.removeAll(keepingCapacity: true)
+                if let line, case .terminated = continuation.yield(line) { return false }
+                start = end + 1
             }
-            let line = String(data: buffer[..<index], encoding: .utf8)
-            buffer.removeSubrange(...index)
-            if let line, case .terminated = continuation.yield(line) { return false }
+            return true
         }
-        if let limit, buffer.count > limit {
-            onOverflow()
-            return false
-        }
-        return true
     }
 
     private static func flush(_ buffer: inout Data, to continuation: AsyncStream<String>.Continuation) {

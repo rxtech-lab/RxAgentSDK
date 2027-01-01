@@ -345,6 +345,47 @@ struct CodexTurnDecoderTests {
         #expect(usage.first?.cacheReadTokens == 9984)
     }
 
+    @Test("Codex reconnects keep the same turn active until completion")
+    func reconnecting() async {
+        let events = await collect { continuation in
+            let decoder = makeDecoder(continuation)
+            await decoder.recordThreadID("t1")
+            await decoder.recordNativeTurnID("turn1")
+            await decoder.handleNotification(method: "error", params: .object([
+                "willRetry": .bool(true),
+                "error": .object(["message": .string("Reconnecting... 2/5")]),
+            ]))
+            let target = await decoder.steerTarget()
+            #expect(target?.turnID == "turn1")
+            await decoder.handleNotification(method: "item/agentMessage/delta", params: .object([
+                "delta": .string("Resumed"),
+            ]))
+            await decoder.handleNotification(method: "turn/completed", params: .object([
+                "turn": .object(["status": .string("completed")]),
+            ]))
+            await decoder.finishTurn(threadID: "t1")
+        }
+        #expect(events.text == ["Resumed"])
+        #expect(events.contains { if case .turnEnded = $0 { true } else { false } })
+        #expect(!events.contains { if case .failed = $0 { true } else { false } })
+    }
+
+    @Test("Codex errors without a pending retry end the turn", arguments: [true, false])
+    func terminalError(includesRetryFlag: Bool) async {
+        let events = await collect { continuation in
+            let decoder = makeDecoder(continuation)
+            await decoder.recordThreadID("t1")
+            await decoder.recordNativeTurnID("turn1")
+            var params: [String: JSONValue] = ["error": .object(["message": .string("Disconnected")])]
+            if includesRetryFlag { params["willRetry"] = .bool(false) }
+            await decoder.handleNotification(method: "error", params: .object(params))
+            #expect(await decoder.steerTarget() == nil)
+            await decoder.finishTurn(threadID: "t1")
+        }
+        let failures = events.compactMap { if case .failed(let e) = $0 { e } else { nil } }
+        #expect(failures.first?.description.contains("Disconnected") == true)
+    }
+
     @Test("turn/failed surfaces the agent's message")
     func turnFailed() async {
         let events = await collect { continuation in
